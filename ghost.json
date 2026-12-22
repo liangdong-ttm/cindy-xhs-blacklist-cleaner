@@ -3,11 +3,12 @@
   "minCindyVersion": "0.1.200",
   "id": "xhs-blacklist-cleaner",
   "name": "小红书黑名单清理",
-  "version": "1.0.0",
+  "version": "1.1.0",
+  "releaseNotes": "按小红书真实界面适配完整 5 步清理链路（黑名单行 → 详情页双信号核验 → 发私信 → 右上角更多 → 关闭「加入黑名单」开关）；新增列表与详情页截图证据采集、已注销置顶排序审核表、勾选确认后再删除以及独立 HTML 报告导出；新增小米/OPPO/vivo 模拟点击权限检测提示。",
   "entry": "main.js",
   "icon": "assets/icon.png",
-  "description": "点进小红书 App 黑名单头像核验已注销账号，双信号确认后慢速分批取消拉黑。",
-  "whenToUse": "用户想清理小红书黑名单、找出黑名单中已注销账号或批量取消拉黑失效账号时使用",
+  "description": "扫描小红书 App 黑名单并核验已注销账号，生成带截图证据的置顶报告，勾选确认后通过私信设置开关安全解除拉黑。",
+  "whenToUse": "用户想清理小红书黑名单、找出黑名单中已注销账号、导出黑名单状态报告或批量取消拉黑失效账号时使用",
   "locales": {
     "en": "locales/en.json",
     "zh-CN": "locales/zh-CN.json"
@@ -21,7 +22,7 @@
       {
         "dir": "manual/guide",
         "name": "guide",
-        "description": "小红书黑名单双信号核验、断点续跑与实机调试流程"
+        "description": "小红书黑名单真实 5 步清理路径、双信号核验与截图报告控制台说明"
       }
     ]
   },
@@ -52,7 +53,7 @@
     },
     {
       "name": "xhs_blacklist_inspect_screen",
-      "description": "只读抓取当前手机屏幕 UI 节点树，识别当前处于黑名单列表页还是用户详情页，并返回行结构与双信号命中详情。",
+      "description": "只读抓取当前手机屏幕 UI 节点树，识别处于黑名单列表、用户详情、私信聊天还是聊天设置页，并返回结构与双信号命中情况。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -81,23 +82,32 @@
     },
     {
       "name": "xhs_blacklist_run_batch",
-      "description": "在当前小红书黑名单页执行一小批只读核验（dry_run）或确认后取消拉黑（clean）；默认 dry_run，绝不静默删人。",
+      "description": "在当前小红书黑名单页执行一小批只读扫描（scan）或双信号核验后经私信开关取消拉黑（clean）；默认 scan，绝不静默删人。",
       "parameters": {
         "type": "object",
         "properties": {
           "mode": {
             "type": "string",
             "enum": [
-              "dry_run",
+              "scan",
               "clean"
             ],
             "title": "执行模式",
-            "description": "dry_run 只核验不移除；clean 对双信号确认的已注销账号执行取消拉黑。"
+            "description": "scan 只核验生成清单不解除拉黑；clean 对双信号确认的已注销账号经私信设置开关解除拉黑。"
+          },
+          "scanScope": {
+            "type": "string",
+            "enum": [
+              "fast_named",
+              "full"
+            ],
+            "title": "扫描范围",
+            "description": "fast_named 仅点进列表显示「用户已注销」的行做双信号复核；full 逐行点进所有未缓存账号详情页。"
           },
           "maxInspect": {
             "type": "integer",
             "title": "本批最多核验人数",
-            "description": "单次工具调用最多检查 1–30 人；大批量 1500 人清理建议在插件工作台面板运行。"
+            "description": "单次工具调用最多检查 1–30 人；1500 人大规模截图报告与勾选删除建议在插件控制台面板运行。"
           },
           "batchRemoveLimit": {
             "type": "integer",
@@ -108,15 +118,6 @@
             "type": "boolean",
             "title": "严格双信号",
             "description": "默认 true：必须同时命中「用户已注销」与「小红书号：(null)」。"
-          },
-          "unblockStrategy": {
-            "type": "string",
-            "enum": [
-              "auto",
-              "list_button"
-            ],
-            "title": "取消拉黑方式",
-            "description": "auto 优先详情页直点按钮，否则退回列表点同行按钮；list_button 始终退回列表点按钮。"
           },
           "serial": {
             "type": "string",

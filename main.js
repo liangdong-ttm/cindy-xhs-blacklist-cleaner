@@ -15,9 +15,7 @@ async function callWorker(method, params, options) {
     params: params || {},
     timeoutMs: (options && options.timeoutMs) || 45000,
   };
-  if (options && options.maxTotalMs) {
-    reqOpts.maxTotalMs = options.maxTotalMs;
-  }
+  if (options && options.maxTotalMs) reqOpts.maxTotalMs = options.maxTotalMs;
   if (options && options.callId) {
     reqOpts.callId = options.callId;
     reqOpts.cancelWithCall = true;
@@ -31,29 +29,20 @@ async function callWorker(method, params, options) {
   return response.result;
 }
 
-// 1. Panel <-> Brain RPC over BroadcastChannel
 channel.onmessage = async function (event) {
   const data = event && event.data;
   if (!data || data.type !== 'panel-rpc' || !data.reqId || !data.method) return;
 
-  if (processedReqs.has(data.reqId)) {
-    return;
-  }
+  if (processedReqs.has(data.reqId)) return;
   processedReqs.set(data.reqId, Date.now());
   pruneProcessed();
 
-  // Immediately acknowledge receipt so panel stops retry loop
   channel.postMessage({ type: 'panel-ack', reqId: data.reqId });
 
   try {
-    const timeoutMs = data.method === 'blacklist/inspect_screen' ? 30000 : 25000;
+    const timeoutMs = data.method === 'blacklist/inspect_screen' ? 35000 : 25000;
     const result = await callWorker(data.method, data.params, { timeoutMs });
-    channel.postMessage({
-      type: 'panel-rpc-result',
-      reqId: data.reqId,
-      ok: true,
-      result,
-    });
+    channel.postMessage({ type: 'panel-rpc-result', reqId: data.reqId, ok: true, result });
   } catch (err) {
     channel.postMessage({
       type: 'panel-rpc-result',
@@ -65,7 +54,6 @@ channel.onmessage = async function (event) {
   }
 };
 
-// 2. Agent tool calls
 cindy.onHostMessage(async function (msg) {
   if (!msg || msg.type !== 'tool-call') return;
 
@@ -98,7 +86,8 @@ cindy.onHostMessage(async function (msg) {
     }
 
     if (msg.tool === 'xhs_blacklist_run_batch') {
-      const mode = args.mode === 'clean' ? 'clean' : 'dry_run';
+      const mode = args.mode === 'clean' ? 'clean' : 'scan';
+      const scanScope = args.scanScope === 'full' ? 'full' : 'fast_named';
       const maxInspect = Math.max(1, Math.min(30, Number(args.maxInspect || 10)));
       const batchRemoveLimit = Math.max(1, Math.min(20, Number(args.batchRemoveLimit || 10)));
       const result = await callWorker(
@@ -107,10 +96,11 @@ cindy.onHostMessage(async function (msg) {
           adbPath: args.adbPath || '',
           serial: args.serial || '',
           mode,
+          scanScope,
+          captureScreenshots: false,
           maxInspect,
           batchRemoveLimit,
           strictDualSignal: args.strictDualSignal !== false,
-          unblockStrategy: args.unblockStrategy || 'auto',
           minDelayMs: Number(args.minDelayMs || 1500),
           maxDelayMs: Number(args.maxDelayMs || 3000),
           cachedActiveKeys: Array.isArray(args.cachedActiveKeys) ? args.cachedActiveKeys : [],

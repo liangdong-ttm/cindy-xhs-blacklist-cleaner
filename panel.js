@@ -8,52 +8,48 @@
   let pollTimer = null;
   let cachedActiveKeys = [];
   let latestJob = null;
+  let reportItems = [];
+  let selectedKeys = new Set();
+  let currentFilter = 'all';
   let isEn = false;
 
   const $ = (id) => document.getElementById(id);
 
   const I18N_EN = {
-    't-title': 'XHS Blacklist Cleaner',
-    't-badge': 'Dual-Signal Verify · Accuracy First',
+    't-title': 'XHS Blacklist Cleaner Console',
+    't-badge': 'Scan Report First · Review & Delete',
     't-subtitle':
-      'Because Xiaohongshu blacklist rows hide account status, this tool taps each avatar to verify "用户已注销" + "小红书号：(null)" before unblocking. Verified active accounts are cached locally for resumable 1500-user cleanup.',
+      '1. Scan your blacklist, open profiles to verify "用户已注销" + "小红书号：(null)", capture screenshots, and sort deactivated users to the top. 2. Review & check entries, then unblock automatically via Message → ... → Blacklist Switch OFF.',
     'btn-refresh-device': 'Refresh Device',
     'btn-inspect': 'Inspect Screen',
-    't-device-card': '1. Android Device Connection',
+    't-device-card': 'Step 1: Connect Android Device / Emulator',
     't-label-device': 'Target Device',
     't-label-adb': 'Custom adb Path (optional)',
-    't-prep-hint':
-      'Open Xiaohongshu on Android and go to Me → Settings → Privacy → Blacklist before starting. If adb is missing, enable Android automation in Cindy Settings.',
-    't-config-card': '2. Accuracy & Rate Strategy',
-    't-label-mode': 'Run Mode',
-    't-label-strategy': 'Unblock Action',
-    't-label-max-inspect': 'Max Users to Check (1–1500)',
+    't-config-card': 'Step 2: Scan Strategy & Rate Limits',
+    't-label-scope': 'Scan Scope (1,500-user scale)',
+    't-label-max-inspect': 'Max Profiles to Verify',
     't-label-batch-remove': 'Max Unblocks per Batch',
-    't-label-min-delay': 'Min Delay After Unblock (ms)',
-    't-label-max-delay': 'Max Delay After Unblock (ms)',
-    't-strict-dual': 'Strict dual-signal (require BOTH deactivated name AND null Red ID to prevent spoofed-name false positives)',
+    't-label-delay': 'Delay After Unblock (ms)',
+    't-chk-shots': 'Capture list-row & profile-header evidence screenshots',
+    't-strict-dual': 'Strict dual-signal (require BOTH deactivated name AND null Red ID)',
     't-skip-cached': 'Resume mode: skip previously verified active accounts',
-    'btn-start': 'Start Run',
+    'btn-scan': '1. Scan & Build Report (Read-Only)',
     'btn-stop': 'Stop Now',
-    'btn-save-cfg': 'Save Settings',
+    'btn-export-html': 'Export HTML Report',
+    'btn-export-json': 'Export JSON',
     'btn-clear-cache': 'Reset Active Cache',
-    'btn-export': 'Export JSON',
     't-stat-status': 'Status',
-    't-stat-checked': 'Checked',
+    't-stat-listed': 'Rows Seen',
+    't-stat-checked': 'Profiles Verified',
     't-stat-deactivated': 'Deactivated',
     't-stat-unblocked': 'Unblocked',
     't-stat-suspected': 'Review Needed',
-    't-stat-skipped': 'Cached Skipped',
-    't-inspect-card': 'Live Screen Inspector (Calibration)',
+    't-inspect-card': 'Live Screen Inspector',
     'btn-close-inspect': 'Hide',
-    't-results-card': 'Findings (Deactivated / Review)',
-    't-col-name': 'List Name',
-    't-col-verdict': 'Verdict',
-    't-col-evidence': 'Detail Page Evidence',
-    't-col-action': 'Action',
-    't-empty-results': 'No records yet. Try Dry-Run with 10–20 users first.',
-    't-logs-card': 'Live Execution Logs',
-    't-empty-logs': 'Waiting to start...',
+    't-results-card': 'Step 3: Blacklist Report & Selection (Deactivated Sorted First)',
+    'btn-select-deactivated': 'Select All Deactivated',
+    'btn-select-none': 'Clear Selection',
+    't-logs-card': 'Live Logs',
   };
 
   function applyLocale(locale) {
@@ -63,16 +59,6 @@
     for (const [id, text] of Object.entries(I18N_EN)) {
       const el = $(id);
       if (el) el.textContent = text;
-    }
-    const modeSel = $('select-mode');
-    if (modeSel) {
-      modeSel.options[0].textContent = 'Dry-Run Verify Only (do not unblock)';
-      modeSel.options[1].textContent = 'Verify & Unblock Confirmed Deactivated';
-    }
-    const stratSel = $('select-strategy');
-    if (stratSel) {
-      stratSel.options[0].textContent = 'Auto (prefer profile button, fallback to list button)';
-      stratSel.options[1].textContent = 'Always return to list row button';
     }
   }
 
@@ -85,7 +71,7 @@
         if (loc) applyLocale(loc);
       }
     } catch {
-      // Fallback stays zh-CN
+      // Keep zh-CN default
     }
   }
 
@@ -108,69 +94,52 @@
       if (entry.retryTimer) clearInterval(entry.retryTimer);
       if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
       pending.delete(data.reqId);
-      if (data.ok) {
-        entry.resolve(data.result);
-      } else {
-        entry.reject(new Error(data.message || data.errorCode || 'RPC failed'));
-      }
+      if (data.ok) entry.resolve(data.result);
+      else entry.reject(new Error(data.message || data.errorCode || 'RPC failed'));
     }
   };
 
-  async function wakeBrain() {
-    try {
-      await fetch('/wake');
-    } catch {
-      // Best-effort wake
-    }
-  }
-
   async function rpc(method, params, timeoutMs) {
-    await wakeBrain();
+    try { await fetch('/wake'); } catch {}
     const reqId = `r_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const payload = { type: 'panel-rpc', reqId, method, params: params || {} };
 
     return new Promise((resolve, reject) => {
-      const entry = {
-        acked: false,
-        resolve,
-        reject,
-        retryTimer: null,
-        timeoutTimer: null,
-      };
+      const entry = { acked: false, resolve, reject, retryTimer: null, timeoutTimer: null };
       pending.set(reqId, entry);
-
       channel.postMessage(payload);
       let attempts = 0;
       entry.retryTimer = setInterval(() => {
-        if (entry.acked) {
-          clearInterval(entry.retryTimer);
-          entry.retryTimer = null;
-          return;
-        }
-        attempts++;
-        if (attempts >= 12) {
+        if (entry.acked || ++attempts >= 12) {
           clearInterval(entry.retryTimer);
           entry.retryTimer = null;
           return;
         }
         channel.postMessage(payload);
       }, 350);
-
       entry.timeoutTimer = setTimeout(() => {
         if (entry.retryTimer) clearInterval(entry.retryTimer);
         pending.delete(reqId);
-        reject(new Error(isEn ? 'Timed out waiting for plugin worker' : '等待插件后台响应超时'));
+        reject(new Error(isEn ? 'Timed out waiting for worker' : '等待插件后台响应超时'));
       }, timeoutMs || 35000);
     });
   }
 
   function updateCacheBadge() {
-    const el = $('cache-badge');
-    if (el) {
-      el.textContent = isEn
-        ? `Cached Active: ${cachedActiveKeys.length}`
-        : `已缓存活跃账号：${cachedActiveKeys.length}`;
-    }
+    $('cache-badge').textContent = isEn
+      ? `Cached Active: ${cachedActiveKeys.length}`
+      : `已缓存活跃账号：${cachedActiveKeys.length}`;
+  }
+
+  function updateSelectionUi() {
+    const count = selectedKeys.size;
+    const delBtn = $('btn-delete-selected');
+    const running = latestJob && latestJob.status === 'running';
+    delBtn.disabled = running || count === 0;
+    delBtn.textContent = isEn ? `2. Delete Selected (${count})` : `2. 删除选中账号 (${count})`;
+    $('results-count').textContent = isEn
+      ? `Total ${reportItems.length} · Selected ${count}`
+      : `共 ${reportItems.length} 条 · 已勾选 ${count} 条`;
   }
 
   async function loadConfig() {
@@ -180,33 +149,29 @@
       const cfg = await res.json();
       if (!cfg || typeof cfg !== 'object') return;
       if (cfg.adbPath) $('input-adb-path').value = cfg.adbPath;
-      if (cfg.mode) $('select-mode').value = cfg.mode;
-      if (cfg.unblockStrategy) $('select-strategy').value = cfg.unblockStrategy;
+      if (cfg.scanScope) $('select-scope').value = cfg.scanScope;
       if (cfg.maxInspect) $('input-max-inspect').value = String(cfg.maxInspect);
       if (cfg.batchRemoveLimit) $('input-batch-remove').value = String(cfg.batchRemoveLimit);
       if (cfg.minDelayMs) $('input-min-delay').value = String(cfg.minDelayMs);
       if (cfg.maxDelayMs) $('input-max-delay').value = String(cfg.maxDelayMs);
+      if (typeof cfg.captureScreenshots === 'boolean') $('chk-screenshots').checked = cfg.captureScreenshots;
       if (typeof cfg.strictDualSignal === 'boolean') $('chk-strict-dual').checked = cfg.strictDualSignal;
       if (typeof cfg.skipCachedActive === 'boolean') $('chk-skip-cached').checked = cfg.skipCachedActive;
-      if (Array.isArray(cfg.cachedActiveKeys)) {
-        cachedActiveKeys = cfg.cachedActiveKeys.slice(0, 2000);
-      }
+      if (Array.isArray(cfg.cachedActiveKeys)) cachedActiveKeys = cfg.cachedActiveKeys.slice(0, 1800);
       updateCacheBadge();
-    } catch {
-      // Ignore initial empty kv
-    }
+    } catch {}
   }
 
   function readFormConfig() {
     return {
       adbPath: $('input-adb-path').value.trim(),
       serial: $('select-device').value,
-      mode: $('select-mode').value,
-      unblockStrategy: $('select-strategy').value,
-      maxInspect: Number($('input-max-inspect').value) || 50,
+      scanScope: $('select-scope').value,
+      maxInspect: Number($('input-max-inspect').value) || 100,
       batchRemoveLimit: Number($('input-batch-remove').value) || 20,
       minDelayMs: Number($('input-min-delay').value) || 1500,
       maxDelayMs: Number($('input-max-delay').value) || 3000,
+      captureScreenshots: $('chk-screenshots').checked,
       strictDualSignal: $('chk-strict-dual').checked,
       skipCachedActive: $('chk-skip-cached').checked,
     };
@@ -214,14 +179,9 @@
 
   async function persistConfig() {
     const cfg = readFormConfig();
-    // Keep /kv payload well under 64KB limit (1500 12-char keys ~= 22KB)
-    const keysToSave = cachedActiveKeys.slice(-1800);
     await fetch('/kv', {
       method: 'PUT',
-      body: JSON.stringify({
-        ...cfg,
-        cachedActiveKeys: keysToSave,
-      }),
+      body: JSON.stringify({ ...cfg, cachedActiveKeys: cachedActiveKeys.slice(-1800) }),
     });
     updateCacheBadge();
   }
@@ -232,10 +192,14 @@
     if (empty) empty.remove();
     const div = document.createElement('div');
     div.className = `log-line ${level}`;
-    const ts = new Date().toLocaleTimeString();
-    div.textContent = `[${ts}] ${message}`;
+    div.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
     box.appendChild(div);
     box.scrollTop = box.scrollHeight;
+  }
+
+  function openLightbox(src) {
+    $('lightbox-img').src = src;
+    $('lightbox').classList.remove('hidden');
   }
 
   function setStatusPill(kind, text) {
@@ -256,44 +220,34 @@
       autoOpt.value = '';
       autoOpt.textContent = isEn ? 'Auto-select first ready device' : '自动选择首台就绪设备';
       select.appendChild(autoOpt);
-
       for (const dev of info.devices || []) {
         const opt = document.createElement('option');
         opt.value = dev.serial;
         opt.textContent = `${dev.model} (${dev.serial}) [${dev.state}]`;
         select.appendChild(opt);
       }
-      if (prev && (info.devices || []).some((d) => d.serial === prev)) {
-        select.value = prev;
-      }
+      if (prev && (info.devices || []).some((d) => d.serial === prev)) select.value = prev;
 
-      if (!info.adb || !info.adb.available) {
+      if (!info.adb?.available) {
         setStatusPill('err', isEn ? 'adb missing' : '未找到 adb');
         $('device-meta').textContent = isEn
-          ? 'No adb binary found. Enable Android automation in Cindy Settings or enter a custom adb path.'
-          : '未检测到 adb。请在 Cindy「设置 → 自动操作」开启 Android 自动操作，或在下方手动填写 adb 路径。';
+          ? 'No adb binary found. Enable Android automation in Cindy Settings or set custom adb path.'
+          : '未找到 adb。请在 Cindy「设置 → 自动操作」开启 Android 自动化或填写自定义路径。';
         return;
       }
-
       const readyCount = (info.devices || []).filter((d) => d.ready).length;
       if (readyCount === 0) {
-        setStatusPill('warn', isEn ? 'No device' : '未连接手机');
-        $('device-meta').textContent = isEn
-          ? `adb ready (${info.adb.source}), 0 authorized devices connected.`
-          : `adb 已就绪（来源：${info.adb.source}），当前未检测到已授权的 Android 设备或模拟器。`;
+        setStatusPill('warn', isEn ? 'No device' : '未连接设备');
+        $('device-meta').textContent = `adb (${info.adb.source}) 已就绪，当前 0 台已授权设备。`;
         return;
       }
-
       const fgText = info.foreground?.packageName
-        ? (info.foreground.isXhs
-            ? (isEn ? 'Foreground: Xiaohongshu' : '当前前台：小红书 App')
-            : (isEn ? `Foreground: ${info.foreground.packageName}` : `当前前台：${info.foreground.packageName}（请切换到小红书黑名单页）`))
+        ? (info.foreground.isXhs ? '前台：小红书 App' : `前台：${info.foreground.packageName}`)
         : '';
-
-      setStatusPill('ok', isEn ? `${readyCount} device(s) ready` : `已连接 ${readyCount} 台设备`);
+      setStatusPill('ok', isEn ? `${readyCount} ready` : `已连接 ${readyCount} 台`);
       $('device-meta').textContent = `${info.adb.version} · ${info.selectedSerial || ''} ${fgText ? '· ' + fgText : ''}`;
     } catch (err) {
-      setStatusPill('err', isEn ? 'Check failed' : '检测失败');
+      setStatusPill('err', isEn ? 'Error' : '检测失败');
       $('device-meta').textContent = err.message || String(err);
     }
   }
@@ -315,49 +269,178 @@
         foreground: data.foreground,
         screenSize: data.screenSize,
         risk: data.risk,
-        dialog: data.dialog?.isDialog ? data.dialog : undefined,
         blacklistRows: (data.blacklist?.rows || []).map((r) => ({
           index: r.index,
           displayName: r.displayName,
-          actionButton: r.actionButton?.label || null,
+          listLooksDeactivated: r.listLooksDeactivated,
           profileTapPoint: r.profileTapPoint,
         })),
-        profileVerdict:
-          data.profile?.pageType === 'profile_detail'
-            ? {
-                verdict: data.profile.verdict,
-                reason: data.profile.reason,
-                signals: data.profile.signals,
-                directUnblockButton: data.profile.directUnblockButton?.label || null,
-              }
-            : data.profile?.pageType,
+        profile: data.profile?.pageType === 'profile_detail' ? {
+          verdict: data.profile.verdict,
+          reason: data.profile.reason,
+          signals: data.profile.signals,
+          hasMessageButton: Boolean(data.profile.messageButton),
+        } : undefined,
+        chatPage: data.chatPage?.isChatPage ? data.chatPage : undefined,
+        chatSettings: data.chatSettings?.isChatSettingsPage ? data.chatSettings : undefined,
       };
-
       const container = $('inspect-summary');
       container.innerHTML = '';
       const heading = document.createElement('div');
-      heading.textContent = isEn
-        ? `Page: ${data.detectedPage} · Rows detected: ${data.blacklist?.rowCount || 0}`
-        : `识别页面：${data.detectedPage} · 检测到列表行：${data.blacklist?.rowCount || 0} 条`;
+      heading.textContent = `识别页面：${data.detectedPage} · 黑名单行：${data.blacklist?.rowCount || 0} 条`;
       const pre = document.createElement('pre');
       pre.textContent = JSON.stringify(summary, null, 2);
-      container.appendChild(heading);
-      container.appendChild(pre);
+      container.append(heading, pre);
 
-      const shotWrap = $('inspect-shot-wrap');
-      const shotImg = $('inspect-shot');
-      if (data.screenshotBase64) {
-        shotImg.src = `data:image/png;base64,${data.screenshotBase64}`;
-        shotWrap.classList.remove('hidden');
+      if (data.screenshotDataUrl) {
+        $('inspect-shot').src = data.screenshotDataUrl;
+        $('inspect-shot-wrap').classList.remove('hidden');
       } else {
-        shotWrap.classList.add('hidden');
+        $('inspect-shot-wrap').classList.add('hidden');
       }
-      appendLocalLog('info', isEn ? `Screen inspected: ${data.detectedPage}` : `已完成当前屏探测：${data.detectedPage}`);
+      appendLocalLog('info', `探测当前屏完成：${data.detectedPage}`);
     } catch (err) {
       appendLocalLog('error', err.message || String(err));
     } finally {
       $('btn-inspect').disabled = false;
     }
+  }
+
+  function renderTable() {
+    const tbody = $('results-tbody');
+    tbody.innerHTML = '';
+    const filtered = currentFilter === 'all'
+      ? reportItems
+      : reportItems.filter((it) => it.verdict === currentFilter);
+
+    if (filtered.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.className = 'empty-cell';
+      td.textContent = isEn ? 'No matching items.' : '当前筛选条件下暂无记录。';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      updateSelectionUi();
+      return;
+    }
+
+    for (const item of filtered) {
+      const tr = document.createElement('tr');
+
+      // Checkbox
+      const tdChk = document.createElement('td');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = selectedKeys.has(item.rowKey);
+      cb.disabled = item.actionTaken === 'unblocked' || item.verdict === 'ACTIVE';
+      cb.addEventListener('change', () => {
+        if (cb.checked) selectedKeys.add(item.rowKey);
+        else selectedKeys.delete(item.rowKey);
+        updateSelectionUi();
+      });
+      tdChk.appendChild(cb);
+
+      // List info + list screenshot
+      const tdList = document.createElement('td');
+      const nameDiv = document.createElement('div');
+      nameDiv.style.fontWeight = '600';
+      nameDiv.textContent = item.displayName || item.rowKey;
+      tdList.appendChild(nameDiv);
+      if (item.listScreenshot) {
+        const img = document.createElement('img');
+        img.className = 'thumb-row';
+        img.src = item.listScreenshot;
+        img.alt = item.displayName || 'list row';
+        img.addEventListener('click', () => openLightbox(item.listScreenshot));
+        tdList.appendChild(img);
+      }
+
+      // Profile status screenshot
+      const tdProf = document.createElement('td');
+      if (item.profileScreenshot) {
+        const img = document.createElement('img');
+        img.className = 'thumb-profile';
+        img.src = item.profileScreenshot;
+        img.alt = 'profile detail';
+        img.addEventListener('click', () => openLightbox(item.profileScreenshot));
+        tdProf.appendChild(img);
+      } else {
+        tdProf.textContent = item.verdict === 'ACTIVE' ? (isEn ? '(Active)' : '（活跃未截图）') : '-';
+      }
+
+      // Verdict + dual signal evidence
+      const tdEv = document.createElement('td');
+      const tag = document.createElement('span');
+      if (item.verdict === 'CONFIRMED_DEACTIVATED') {
+        tag.className = 'tag tag-deactivated';
+        tag.textContent = isEn ? 'Confirmed Deactivated' : '确认已注销（双信号）';
+      } else if (item.verdict === 'SUSPECTED_REVIEW') {
+        tag.className = 'tag tag-suspected';
+        tag.textContent = isEn ? 'Review Needed' : '单信号待核对';
+      } else if (item.verdict === 'ACTIVE') {
+        tag.className = 'tag tag-active';
+        tag.textContent = isEn ? 'Active' : '活跃账号';
+      } else {
+        tag.className = 'tag tag-other';
+        tag.textContent = item.verdict;
+      }
+      tdEv.appendChild(tag);
+      const evDiv = document.createElement('div');
+      evDiv.className = 'evidence-text';
+      const sig = item.signals || {};
+      evDiv.textContent = [sig.matchedNameText, sig.redIdRawText].filter(Boolean).join(' · ') || item.reason || '-';
+      tdEv.appendChild(evDiv);
+
+      // Action status
+      const tdAct = document.createElement('td');
+      const statusMap = {
+        pending_review: isEn ? 'Ready to delete' : '待用户确认删除',
+        unblocked: isEn ? 'Unblocked' : '已解除拉黑',
+        unblock_failed: isEn ? 'Failed' : '移除失败',
+        skipped_fail_closed: isEn ? 'Skipped (Review)' : '已跳过待核对',
+        kept: isEn ? 'Kept' : '保留',
+      };
+      tdAct.textContent = statusMap[item.actionTaken] || item.actionTaken || '-';
+      if (item.error) {
+        const errEl = document.createElement('div');
+        errEl.className = 'evidence-text';
+        errEl.textContent = item.error;
+        tdAct.appendChild(errEl);
+      }
+
+      tr.append(tdChk, tdList, tdProf, tdEv, tdAct);
+      tbody.appendChild(tr);
+    }
+    updateSelectionUi();
+  }
+
+  function mergeItemsIntoReport(incomingItems, mode) {
+    if (!Array.isArray(incomingItems) || incomingItems.length === 0) return;
+    if (mode === 'scan') {
+      reportItems = incomingItems.slice();
+      // Auto-select ONLY dual-signal CONFIRMED_DEACTIVATED items
+      selectedKeys = new Set(
+        reportItems
+          .filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED' && it.actionTaken !== 'unblocked')
+          .map((it) => it.rowKey)
+      );
+    } else {
+      // Merge deletion results back into existing reportItems
+      const byKey = new Map(reportItems.map((it) => [it.rowKey, it]));
+      for (const upd of incomingItems) {
+        const existing = byKey.get(upd.rowKey);
+        if (existing) {
+          existing.actionTaken = upd.actionTaken;
+          existing.error = upd.error;
+          existing.unblockMethod = upd.unblockMethod;
+          if (upd.actionTaken === 'unblocked') selectedKeys.delete(upd.rowKey);
+        } else {
+          reportItems.push(upd);
+        }
+      }
+    }
+    renderTable();
   }
 
   function renderJob(job) {
@@ -370,71 +453,25 @@
 
     $('stat-status').textContent = statusLabels[job.status] || job.status || 'idle';
     const s = job.stats || {};
+    $('stat-listed').textContent = String(s.listedTotal || 0);
     $('stat-checked').textContent = String(s.checked || 0);
     $('stat-deactivated').textContent = String(s.deactivated || 0);
     $('stat-unblocked').textContent = String(s.unblocked || 0);
     $('stat-suspected').textContent = String(s.suspected || 0);
-    $('stat-skipped').textContent = String(s.skippedCached || 0);
 
     const running = job.status === 'running';
-    $('btn-start').disabled = running;
+    $('btn-scan').disabled = running;
     $('btn-stop').disabled = !running;
     $('current-target-label').textContent = job.currentTarget?.displayName
-      ? (isEn ? `Checking: ${job.currentTarget.displayName}` : `正在核验：${job.currentTarget.displayName}`)
+      ? `正在处理：${job.currentTarget.displayName}`
       : (job.stopReason ? String(job.stopReason) : '');
 
-    // Render findings table
-    const items = job.items || [];
-    $('results-count').textContent = isEn ? `${items.length} item(s)` : `${items.length} 条`;
-    const tbody = $('results-tbody');
-    tbody.innerHTML = '';
-    if (items.length === 0) {
-      const tr = document.createElement('tr');
-      const td = document.createElement('td');
-      td.colSpan = 4;
-      td.className = 'empty-cell';
-      td.textContent = isEn ? 'No deactivated or suspected accounts found yet.' : '暂未命中已注销或待核对账号。';
-      tr.appendChild(td);
-      tbody.appendChild(tr);
-    } else {
-      for (const item of items) {
-        const tr = document.createElement('tr');
+    mergeItemsIntoReport(job.items, job.mode);
 
-        const tdName = document.createElement('td');
-        tdName.textContent = item.displayName || item.rowKey;
-
-        const tdVerdict = document.createElement('td');
-        const tag = document.createElement('span');
-        if (item.verdict === 'CONFIRMED_DEACTIVATED') {
-          tag.className = 'tag tag-deactivated';
-          tag.textContent = isEn ? 'Deactivated' : '确认已注销';
-        } else if (item.verdict === 'SUSPECTED_REVIEW') {
-          tag.className = 'tag tag-suspected';
-          tag.textContent = isEn ? 'Review' : '单信号待核对';
-        } else {
-          tag.className = 'tag tag-other';
-          tag.textContent = item.verdict;
-        }
-        tdVerdict.appendChild(tag);
-
-        const tdEv = document.createElement('td');
-        const sig = item.signals || {};
-        tdEv.textContent = [sig.matchedNameText, sig.redIdRawText].filter(Boolean).join(' · ') || item.reason || '-';
-
-        const tdAct = document.createElement('td');
-        tdAct.textContent = item.actionTaken || '-';
-
-        tr.append(tdName, tdVerdict, tdEv, tdAct);
-        tbody.appendChild(tr);
-      }
-    }
-
-    // Render logs
-    const logs = job.logs || [];
-    if (logs.length > 0) {
+    if (Array.isArray(job.logs) && job.logs.length > 0) {
       const box = $('log-box');
       box.innerHTML = '';
-      for (const entry of logs) {
+      for (const entry of job.logs) {
         const div = document.createElement('div');
         div.className = `log-line ${entry.level || 'info'}`;
         const t = entry.at ? new Date(entry.at).toLocaleTimeString() : '';
@@ -444,21 +481,18 @@
       box.scrollTop = box.scrollHeight;
     }
 
-    // Merge newly verified active account keys into persistent cache
     if (Array.isArray(job.newActiveKeys) && job.newActiveKeys.length > 0) {
       const merged = new Set(cachedActiveKeys);
       let added = 0;
       for (const k of job.newActiveKeys) {
-        if (!merged.has(k)) {
-          merged.add(k);
-          added++;
-        }
+        if (!merged.has(k)) { merged.add(k); added++; }
       }
       if (added > 0) {
         cachedActiveKeys = Array.from(merged).slice(-1800);
         updateCacheBadge();
       }
     }
+    updateSelectionUi();
   }
 
   function startPolling() {
@@ -466,10 +500,9 @@
     pollTimer = setInterval(async () => {
       try {
         const res = await rpc('blacklist/job_status', {}, 15000);
-        const job = res?.job;
-        if (!job) return;
-        renderJob(job);
-        if (job.status !== 'running') {
+        if (!res?.job) return;
+        renderJob(res.job);
+        if (res.job.status !== 'running') {
           clearInterval(pollTimer);
           pollTimer = null;
           await persistConfig();
@@ -480,13 +513,33 @@
     }, 1000);
   }
 
-  async function startRun() {
+  async function startScan() {
     const cfg = readFormConfig();
     await persistConfig();
     try {
       const res = await rpc('blacklist/start', {
         ...cfg,
+        mode: 'scan',
         cachedActiveKeys: cfg.skipCachedActive ? cachedActiveKeys : [],
+      }, 25000);
+      renderJob(res.job);
+      startPolling();
+    } catch (err) {
+      appendLocalLog('error', err.message || String(err));
+    }
+  }
+
+  async function startDeleteSelected() {
+    if (selectedKeys.size === 0) return;
+    const cfg = readFormConfig();
+    const chosen = reportItems.filter((it) => selectedKeys.has(it.rowKey));
+    const names = Array.from(new Set(chosen.map((it) => it.displayName).filter(Boolean)));
+    try {
+      const res = await rpc('blacklist/start', {
+        ...cfg,
+        mode: 'delete_selected',
+        selectedRowKeys: Array.from(selectedKeys),
+        selectedDisplayNames: names,
       }, 25000);
       renderJob(res.job);
       startPolling();
@@ -504,11 +557,61 @@
     }
   }
 
-  function exportJson() {
+  function escapeHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function exportHtmlReport() {
+    const rowsHtml = reportItems
+      .map((it) => {
+        const sig = it.signals || {};
+        const ev = [sig.matchedNameText, sig.redIdRawText].filter(Boolean).join(' · ') || it.reason || '-';
+        const listImg = it.listScreenshot ? `<img src="${it.listScreenshot}" style="max-width:180px;max-height:54px;border-radius:6px;display:block;margin-top:4px">` : '';
+        const profImg = it.profileScreenshot ? `<img src="${it.profileScreenshot}" style="max-width:220px;max-height:96px;border-radius:8px;display:block">` : '-';
+        return `<tr>
+          <td><strong>${escapeHtml(it.displayName || it.rowKey)}</strong>${listImg}</td>
+          <td>${profImg}</td>
+          <td><b>${escapeHtml(it.verdict)}</b><div style="color:#666;font-size:12px">${escapeHtml(ev)}</div></td>
+          <td>${escapeHtml(it.actionTaken || '-')}</td>
+        </tr>`;
+      })
+      .join('\n');
+
+    const s = latestJob?.stats || {};
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>小红书黑名单清理报告</title>
+<style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#1a1a1a}
+table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border-bottom:1px solid #e5e7eb;padding:10px;text-align:left;vertical-align:middle}
+th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap;margin:14px 0}.stat{padding:10px 14px;border:1px solid #e5e7eb;border-radius:10px;min-width:120px}</style>
+</head><body><h1>小红书黑名单清理报告</h1><p>导出时间：${escapeHtml(new Date().toLocaleString())}</p>
+<div class="stats">
+<div class="stat"><div>扫描列表行</div><h2>${s.listedTotal || reportItems.length}</h2></div>
+<div class="stat"><div>核验详情页</div><h2>${s.checked || 0}</h2></div>
+<div class="stat"><div>确认已注销</div><h2 style="color:#16a34a">${s.deactivated || 0}</h2></div>
+<div class="stat"><div>已解除拉黑</div><h2 style="color:#e02442">${s.unblocked || 0}</h2></div>
+<div class="stat"><div>单信号待核对</div><h2 style="color:#d97706">${s.suspected || 0}</h2></div>
+</div>
+<table><thead><tr><th>列表信息与截图</th><th>详情页状态截图</th><th>判定与双信号证据</th><th>执行状态</th></tr></thead>
+<tbody>${rowsHtml || '<tr><td colspan="4">无记录</td></tr>'}</tbody></table></body></html>`;
+
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `xhs-blacklist-report-${Date.now()}.html`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportJsonReport() {
     const payload = {
       exportedAt: new Date().toISOString(),
       cachedActiveCount: cachedActiveKeys.length,
       job: latestJob,
+      reportItems,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -522,18 +625,42 @@
   $('btn-refresh-device').addEventListener('click', refreshDevices);
   $('btn-inspect').addEventListener('click', inspectScreen);
   $('btn-close-inspect').addEventListener('click', () => $('inspect-card').classList.add('hidden'));
-  $('btn-start').addEventListener('click', startRun);
+  $('btn-scan').addEventListener('click', startScan);
+  $('btn-delete-selected').addEventListener('click', startDeleteSelected);
   $('btn-stop').addEventListener('click', stopRun);
-  $('btn-save-cfg').addEventListener('click', async () => {
-    await persistConfig();
-    appendLocalLog('success', isEn ? 'Settings saved.' : '参数已保存。');
-  });
+  $('btn-export-html').addEventListener('click', exportHtmlReport);
+  $('btn-export-json').addEventListener('click', exportJsonReport);
   $('btn-clear-cache').addEventListener('click', async () => {
     cachedActiveKeys = [];
     await persistConfig();
-    appendLocalLog('info', isEn ? 'Active account cache cleared.' : '已清空活跃账号缓存，下次将从头重新核验。');
+    appendLocalLog('info', '已清空活跃账号缓存。');
   });
-  $('btn-export').addEventListener('click', exportJson);
+  $('btn-select-deactivated').addEventListener('click', () => {
+    selectedKeys = new Set(
+      reportItems
+        .filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED' && it.actionTaken !== 'unblocked')
+        .map((it) => it.rowKey)
+    );
+    renderTable();
+  });
+  $('btn-select-none').addEventListener('click', () => {
+    selectedKeys.clear();
+    renderTable();
+  });
+  $('btn-close-lightbox').addEventListener('click', () => $('lightbox').classList.add('hidden'));
+  $('lightbox').addEventListener('click', (e) => {
+    if (e.target === $('lightbox')) $('lightbox').classList.add('hidden');
+  });
+
+  $('filter-group').addEventListener('click', (e) => {
+    const btn = e.target.closest('.chip');
+    if (!btn) return;
+    currentFilter = btn.dataset.filter || 'all';
+    for (const el of $('filter-group').querySelectorAll('.chip')) {
+      el.classList.toggle('active', el === btn);
+    }
+    renderTable();
+  });
 
   (async function init() {
     await detectHostLocale();
@@ -545,8 +672,6 @@
         renderJob(res.job);
         if (res.job.status === 'running') startPolling();
       }
-    } catch {
-      // Ignore if worker not yet active
-    }
+    } catch {}
   })();
 })();

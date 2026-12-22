@@ -11,18 +11,6 @@ const DEFAULT_DEACTIVATED_NAMES = [
   'Account deactivated',
 ];
 
-const DEFAULT_ACTION_LABELS = [
-  '取消拉黑',
-  '解除拉黑',
-  '移出黑名单',
-  '移除黑名单',
-  '移除',
-  '移出',
-  '已拉黑',
-  'Unblock',
-  'Remove',
-];
-
 const RISK_PATTERNS = [
   /滑块验证/,
   /拖动滑块/,
@@ -91,10 +79,6 @@ function parseAttributes(attrText) {
   return attrs;
 }
 
-/**
- * Pure zero-dependency uiautomator XML parser.
- * Returns { root, nodes, screenSize }.
- */
 function parseUiXml(xml) {
   const text = String(xml || '');
   const root = { tag: 'root', depth: -1, attrs: {}, children: [], parent: null };
@@ -133,6 +117,8 @@ function parseUiXml(xml) {
       contentDesc: (attrs['content-desc'] || '').trim(),
       clickable: attrs.clickable === 'true',
       scrollable: attrs.scrollable === 'true',
+      checkable: attrs.checkable === 'true',
+      checked: attrs.checked === 'true',
       enabled: attrs.enabled !== 'false',
       bounds,
       attrs,
@@ -152,7 +138,7 @@ function parseUiXml(xml) {
     nodes,
     screenSize: {
       width: maxRight || 1080,
-      height: maxBottom || 2400,
+      height: maxBottom || 2340,
     },
   };
 }
@@ -184,11 +170,7 @@ function detectRiskControl(nodes) {
     if (!label) continue;
     for (const pattern of RISK_PATTERNS) {
       if (pattern.test(label)) {
-        return {
-          triggered: true,
-          matchedText: label,
-          pattern: String(pattern),
-        };
+        return { triggered: true, matchedText: label, pattern: String(pattern) };
       }
     }
   }
@@ -197,13 +179,10 @@ function detectRiskControl(nodes) {
 
 function detectConfirmDialog(nodes, screenSize) {
   const sw = screenSize.width || 1080;
-  const sh = screenSize.height || 2400;
-
+  const sh = screenSize.height || 2340;
   let confirmButton = null;
   let cancelButton = null;
   let dialogHintText = '';
-
-  // Look for dialog / popup context keywords
   const dialogContextRe = /(确定|确认|解除拉黑|取消拉黑|移出黑名单|不再屏蔽|恢复正常|移除黑名单|Remove|Unblock)/i;
 
   for (const node of nodes) {
@@ -214,11 +193,9 @@ function detectConfirmDialog(nodes, screenSize) {
       if (!dialogHintText) dialogHintText = label;
     }
 
-    // Modal action buttons typically sit in the middle/bottom half (not header bar)
-    const inDialogZone = node.bounds.top >= sh * 0.25 && node.bounds.bottom <= sh * 0.96;
+    const inDialogZone = node.bounds.top >= sh * 0.2 && node.bounds.bottom <= sh;
     if (!inDialogZone) continue;
 
-    // Check CANCEL first ONLY for exact cancel words (never matching "取消拉黑"!)
     if (CANCEL_ACTION_RE.test(label)) {
       if (!cancelButton || node.clickable) {
         cancelButton = { label, bounds: node.bounds, clickable: node.clickable };
@@ -226,9 +203,7 @@ function detectConfirmDialog(nodes, screenSize) {
       continue;
     }
 
-    // Check CONFIRM action words ("取消拉黑", "解除拉黑", "移除", "确定", etc.)
     if (CONFIRM_ACTION_RE.test(label)) {
-      // Avoid confusing a full list-row button when no cancel button exists
       const isRowRightEdge = node.bounds.left > sw * 0.65 && node.bounds.height < sh * 0.08;
       if (!confirmButton || (!isRowRightEdge && node.clickable)) {
         confirmButton = { label, bounds: node.bounds, clickable: node.clickable, isRowRightEdge };
@@ -236,9 +211,7 @@ function detectConfirmDialog(nodes, screenSize) {
     }
   }
 
-  // A true confirmation modal normally has BOTH a confirm button AND a cancel button (or clear dialog prompt text)
   const isDialog = Boolean(confirmButton && (cancelButton || (dialogHintText && !confirmButton.isRowRightEdge)));
-
   return {
     isDialog,
     title: dialogHintText || null,
@@ -247,38 +220,34 @@ function detectConfirmDialog(nodes, screenSize) {
   };
 }
 
-function buildActionMatcher(extraActionLabels = []) {
-  const labels = [...DEFAULT_ACTION_LABELS, ...extraActionLabels]
-    .map((s) => String(s || '').trim())
-    .filter(Boolean);
-  return (text) => {
-    const t = String(text || '').trim();
-    if (!t) return false;
-    return labels.some((kw) => t === kw || t.toLowerCase() === kw.toLowerCase());
-  };
-}
-
-function buildRowFingerprint(displayName, secondaryTexts, indexHint) {
+function buildRowFingerprint(displayName, secondaryTexts, duplicateOrdinal) {
   const basis = [displayName || '', ...(secondaryTexts || [])]
     .map((s) => s.trim())
     .filter(Boolean)
     .join('|');
-  if (!basis) {
-    return `unnamed:${indexHint}`;
-  }
-  return crypto.createHash('sha1').update(basis).digest('hex').slice(0, 12);
+  const suffix = duplicateOrdinal > 0 ? `#${duplicateOrdinal}` : '';
+  const raw = (basis || 'unnamed') + suffix;
+  return crypto.createHash('sha1').update(raw).digest('hex').slice(0, 12);
+}
+
+function isDeactivatedNameText(text, extraNames = []) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  const list = [...DEFAULT_DEACTIVATED_NAMES, ...extraNames];
+  return list.some((kw) => t === kw || t.toLowerCase() === kw.toLowerCase());
 }
 
 /**
- * Extract user rows on the Blacklist list screen.
- * Important: In Xiaohongshu App, the blacklist list does NOT show whether a user is deactivated;
- * we must identify each row's avatar/profile tap zone AND its right-side unblock button.
+ * Step 1: Parse the Blacklist list page (observed in real screen recording):
+ * - Header: "黑名单"
+ * - Rows: avatar + nickname ONLY (no inline remove button on modern Xiaohongshu!)
+ * - Some deactivated rows display "用户已注销" right in the list, while others may show old nicknames.
  */
 function extractBlacklistRows(parsed, options = {}) {
   const { nodes, screenSize } = parsed;
   const sw = screenSize.width || 1080;
-  const sh = screenSize.height || 2400;
-  const isActionLabel = buildActionMatcher(options.extraActionLabels);
+  const sh = screenSize.height || 2340;
+  const extraNames = options.extraDeactivatedKeywords || [];
 
   let hasBlacklistHeader = false;
   let headerBottom = Math.round(sh * 0.08);
@@ -296,7 +265,19 @@ function extractBlacklistRows(parsed, options = {}) {
     }
   }
 
-  // Locate primary scrollable list container if present
+  // Ensure this isn't the Chat Settings page (which has "加入黑名单" + "清空聊天记录")
+  const hasChatSettingsCue = nodes.some((n) => /^(清空聊天记录|加入黑名单)$/.test(getNodeLabel(n)));
+  if (hasChatSettingsCue && !hasBlacklistHeader) {
+    return {
+      isBlacklistPage: false,
+      hasBlacklistHeader: false,
+      isEmptyList: false,
+      headerBottom,
+      listBounds: { left: 0, top: headerBottom, right: sw, bottom: sh },
+      rows: [],
+    };
+  }
+
   const listContainers = nodes.filter(
     (n) =>
       n.bounds &&
@@ -304,7 +285,6 @@ function extractBlacklistRows(parsed, options = {}) {
       n.bounds.height >= sh * 0.3 &&
       (n.scrollable || /RecyclerView|ListView/i.test(n.className))
   );
-  // Pick the deepest / largest main list container
   listContainers.sort((a, b) => b.bounds.height * b.bounds.width - a.bounds.height * a.bounds.width);
   const primaryList = listContainers[0] || null;
 
@@ -315,31 +295,31 @@ function extractBlacklistRows(parsed, options = {}) {
         c.bounds &&
         c.bounds.width >= sw * 0.7 &&
         c.bounds.height >= sh * 0.04 &&
-        c.bounds.height <= sh * 0.24 &&
-        c.bounds.top >= headerBottom - 10 &&
+        c.bounds.height <= sh * 0.18 &&
+        c.bounds.top >= headerBottom - 15 &&
         c.bounds.bottom <= sh * 0.99
     );
   }
 
-  // Fallback: if RecyclerView wasn't marked scrollable or hierarchy differs, infer rows by geometry
   if (candidateContainers.length === 0) {
     candidateContainers = nodes.filter(
       (n) =>
         n.bounds &&
         n.bounds.width >= sw * 0.75 &&
-        n.bounds.height >= sh * 0.045 &&
-        n.bounds.height <= sh * 0.18 &&
+        n.bounds.height >= sh * 0.042 &&
+        n.bounds.height <= sh * 0.16 &&
         n.bounds.top >= headerBottom &&
         n.bounds.bottom <= sh * 0.98 &&
-        n.children.length >= 2 &&
+        n.children.length >= 1 &&
         !n.scrollable
     );
-    // Keep only non-overlapping outermost row candidates
     candidateContainers.sort((a, b) => a.bounds.top - b.bounds.top || a.depth - b.depth);
     const deduped = [];
     for (const c of candidateContainers) {
       const overlaps = deduped.some(
-        (prev) => Math.min(prev.bounds.bottom, c.bounds.bottom) - Math.max(prev.bounds.top, c.bounds.top) > c.bounds.height * 0.5
+        (prev) =>
+          Math.min(prev.bounds.bottom, c.bounds.bottom) - Math.max(prev.bounds.top, c.bounds.top) >
+          c.bounds.height * 0.5
       );
       if (!overlaps) deduped.push(c);
     }
@@ -347,14 +327,15 @@ function extractBlacklistRows(parsed, options = {}) {
   }
 
   const rows = [];
+  const nameCountsOnScreen = new Map();
+
   for (let i = 0; i < candidateContainers.length; i++) {
     const container = candidateContainers[i];
     const allDescendants = collectDescendants(container);
     const labeled = collectDescendantLabels(container);
-
-    // Filter out footer hints like "没有更多了" / "共 X 人"
     const allTexts = labeled.map((x) => x.label);
     if (allTexts.length === 0) continue;
+
     if (
       allTexts.length === 1 &&
       /(没有更多|到底了|已经到底|加载中|共\s*\d+\s*(人|位)|黑名单上限|No more)/i.test(allTexts[0])
@@ -362,36 +343,29 @@ function extractBlacklistRows(parsed, options = {}) {
       continue;
     }
 
-    // Find right-side action button (移除 / 取消拉黑 / 解除拉黑 ...)
+    // Optional legacy inline action button if a specific XHS version still shows one
     let actionButton = null;
     for (const item of labeled) {
-      if (isActionLabel(item.label) && item.node.bounds) {
-        actionButton = {
-          label: item.label,
-          bounds: item.node.bounds,
-        };
+      if (/^(移除|移出|取消拉黑|解除拉黑|Remove|Unblock)$/i.test(item.label) && item.node.bounds) {
+        actionButton = { label: item.label, bounds: item.node.bounds };
         break;
       }
     }
 
-    // Separate user texts from action button text
-    const nonButtonLabels = labeled.filter(
-      (item) => !actionButton || item.node !== allDescendants.find((d) => d.bounds === actionButton.bounds) && !isActionLabel(item.label)
-    );
+    const nonButtonLabels = labeled.filter((item) => !actionButton || item.label !== actionButton.label);
     const displayName = nonButtonLabels[0]?.label || '';
     const secondaryTexts = nonButtonLabels.slice(1).map((x) => x.label);
-    if (!displayName && !actionButton) continue;
+    if (!displayName) continue;
 
-    // Locate avatar / profile tap target (left side of row, safely away from action button!)
     const avatarNode = allDescendants.find(
       (d) =>
         d !== container &&
         d.bounds &&
         /ImageView|DraweeView|Avatar/i.test(d.className) &&
         d.bounds.left < sw * 0.3 &&
-        d.bounds.width >= 40 &&
+        d.bounds.width >= 36 &&
         d.bounds.width <= sw * 0.25 &&
-        d.bounds.height >= 40
+        d.bounds.height >= 36
     );
 
     let profileTapPoint;
@@ -401,15 +375,16 @@ function extractBlacklistRows(parsed, options = {}) {
       const nb = nonButtonLabels[0].node.bounds;
       profileTapPoint = { x: nb.cx, y: nb.cy, source: 'nickname' };
     } else {
-      const safeRight = actionButton ? actionButton.bounds.left - 24 : container.bounds.right - 24;
       profileTapPoint = {
-        x: Math.round((container.bounds.left + Math.max(container.bounds.left + 80, safeRight)) / 2),
+        x: Math.round(container.bounds.left + container.bounds.width * 0.35),
         y: container.bounds.cy,
         source: 'row-left',
       };
     }
 
-    const rowKey = buildRowFingerprint(displayName, secondaryTexts, i);
+    const dupCount = nameCountsOnScreen.get(displayName) || 0;
+    nameCountsOnScreen.set(displayName, dupCount + 1);
+    const rowKey = buildRowFingerprint(displayName, secondaryTexts, dupCount);
 
     rows.push({
       index: rows.length,
@@ -417,25 +392,22 @@ function extractBlacklistRows(parsed, options = {}) {
       displayName,
       secondaryTexts,
       allTexts,
+      listLooksDeactivated: isDeactivatedNameText(displayName, extraNames),
       bounds: container.bounds,
       profileTapPoint,
       actionButton,
     });
   }
 
-  // Sort top-to-bottom
   rows.sort((a, b) => a.bounds.top - b.bounds.top);
   rows.forEach((r, idx) => {
     r.index = idx;
   });
 
-  const looksLikeBlacklistPage =
-    hasBlacklistHeader ||
-    isEmptyList ||
-    rows.some((r) => Boolean(r.actionButton));
+  const isBlacklistPage = hasBlacklistHeader || isEmptyList;
 
   return {
-    isBlacklistPage: looksLikeBlacklistPage,
+    isBlacklistPage,
     hasBlacklistHeader,
     isEmptyList,
     headerBottom,
@@ -445,48 +417,37 @@ function extractBlacklistRows(parsed, options = {}) {
 }
 
 /**
- * Analyze a user's profile detail page after tapping their avatar/row in the blacklist.
- *
- * Confirmed real-world deactivated state from user screenshot:
- *   - Title text: "用户已注销"
- *   - Red ID text: "小红书号：(null)"
- *
- * Accuracy-first policy (strictDualSignal = true by default):
- *   - CONFIRMED_DEACTIVATED: BOTH deactivated name AND null Red ID matched.
- *   - SUSPECTED_REVIEW: only ONE signal matched (Fail-Closed, never auto-unblocked).
- *   - ACTIVE: normal profile or real Red ID present (protects against spoofed nicknames!).
+ * Step 2: Analyze User Profile Detail page (observed in real screen recording kf_02):
+ * - Deactivated user shows:
+ *   - Title: "用户已注销"
+ *   - Red ID: "小红书号：(null)"
+ *   - Stats: "0 关注", "0 粉丝", "0 获赞与收藏"
+ *   - Action bar: "关注" | "发私信" | (add icon)
+ * - IMPORTANT: Top-right "..." menu on deactivated profile ONLY shows "拉黑" (XHS bug!),
+ *   so to unblock a deactivated user we MUST tap "发私信" -> Chat -> "..." -> toggle "加入黑名单" OFF!
  */
 function analyzeProfileDetail(parsed, options = {}) {
   const { nodes, screenSize } = parsed;
   const sw = screenSize.width || 1080;
-  const sh = screenSize.height || 2400;
+  const sh = screenSize.height || 2340;
   const strictDualSignal = options.strictDualSignal !== false;
-
-  const extraNames = (options.extraDeactivatedKeywords || [])
-    .map((s) => String(s || '').trim())
-    .filter(Boolean);
-  const deactivatedNames = [...DEFAULT_DEACTIVATED_NAMES, ...extraNames];
+  const extraNames = options.extraDeactivatedKeywords || [];
 
   const risk = detectRiskControl(nodes);
   if (risk.triggered) {
-    return {
-      pageType: 'risk_control',
-      verdict: 'HALT_RISK',
-      risk,
-      signals: {},
-      rawTopTexts: [],
-    };
+    return { pageType: 'risk_control', verdict: 'HALT_RISK', risk, signals: {}, rawTopTexts: [] };
   }
 
-  // Check if we are still on the blacklist list (tap didn't navigate yet)
+  // Distinguish Blacklist list, Chat page, and Chat Settings page cleanly
   const listCheck = extractBlacklistRows(parsed, options);
   if (listCheck.hasBlacklistHeader && listCheck.rows.length > 0) {
-    return {
-      pageType: 'blacklist_list',
-      verdict: 'STILL_ON_LIST',
-      signals: {},
-      rawTopTexts: [],
-    };
+    return { pageType: 'blacklist_list', verdict: 'STILL_ON_LIST', signals: {}, rawTopTexts: [] };
+  }
+  if (analyzeChatSettingsPage(parsed).isChatSettingsPage) {
+    return { pageType: 'chat_settings', verdict: 'OTHER_PAGE', signals: {}, rawTopTexts: [] };
+  }
+  if (analyzeChatPage(parsed).isChatPage) {
+    return { pageType: 'chat_page', verdict: 'OTHER_PAGE', signals: {}, rawTopTexts: [] };
   }
 
   const visibleLabels = [];
@@ -496,33 +457,25 @@ function analyzeProfileDetail(parsed, options = {}) {
     visibleLabels.push({ label, node, bounds: node.bounds });
   }
 
-  // Filter top profile header area (top 60% of screen)
   const topLabels = visibleLabels.filter((item) => item.bounds.top <= sh * 0.62);
   const rawTopTexts = topLabels.map((x) => x.label).slice(0, 20);
 
   if (visibleLabels.length === 0) {
-    return {
-      pageType: 'loading',
-      verdict: 'LOADING',
-      signals: {},
-      rawTopTexts,
-    };
+    return { pageType: 'loading', verdict: 'LOADING', signals: {}, rawTopTexts };
   }
 
-  // Signal A: Exact/strong deactivated account name ("用户已注销", etc.)
+  // Signal A: Deactivated name ("用户已注销")
   let nameDeactivated = false;
   let matchedNameText = null;
   for (const item of topLabels) {
-    const t = item.label.trim();
-    const hit = deactivatedNames.some((kw) => t === kw || t.toLowerCase() === kw.toLowerCase());
-    if (hit) {
+    if (isDeactivatedNameText(item.label, extraNames)) {
       nameDeactivated = true;
-      matchedNameText = t;
+      matchedNameText = item.label.trim();
       break;
     }
   }
 
-  // Signal B: Red ID is "(null)" / null ("小红书号：(null)") OR split across two adjacent nodes
+  // Signal B: Red ID "(null)" ("小红书号：(null)" or split across 2 adjacent nodes)
   let redIdFound = false;
   let redIdNull = false;
   let redIdValue = null;
@@ -537,11 +490,8 @@ function analyzeProfileDetail(parsed, options = {}) {
       const val = (m[1] || '').trim();
       if (val) {
         redIdValue = val;
-        if (RED_ID_NULL_VALUE_RE.test(val)) {
-          redIdNull = true;
-        }
+        if (RED_ID_NULL_VALUE_RE.test(val)) redIdNull = true;
       } else {
-        // Check adjacent node on roughly the same horizontal line (split TextView: "小红书号：" + "(null)")
         const sibling = topLabels.find(
           (other, idx) =>
             idx !== i &&
@@ -551,16 +501,13 @@ function analyzeProfileDetail(parsed, options = {}) {
         if (sibling) {
           redIdValue = sibling.label.trim();
           redIdRawText = `${item.label} ${sibling.label}`.trim();
-          if (RED_ID_NULL_VALUE_RE.test(redIdValue)) {
-            redIdNull = true;
-          }
+          if (RED_ID_NULL_VALUE_RE.test(redIdValue)) redIdNull = true;
         }
       }
       break;
     }
   }
 
-  // Also check standalone "(null)" in header if prefix text was omitted/iconized
   if (!redIdFound) {
     const standaloneNull = topLabels.find((item) => /^\(null\)$/i.test(item.label.trim()));
     if (standaloneNull) {
@@ -573,47 +520,45 @@ function analyzeProfileDetail(parsed, options = {}) {
 
   const hasRealRedId = Boolean(redIdFound && !redIdNull && redIdValue && /[0-9a-zA-Z]{4,}/.test(redIdValue));
 
-  // Detect profile-level unblock button if directly visible on detail page
-  let directUnblockButton = null;
+  // Locate "发私信" button (key entry to Chat -> Chat Settings -> Blacklist switch!)
+  let messageButton = null;
   for (const item of visibleLabels) {
-    if (/^(取消拉黑|解除拉黑|移出黑名单|移除黑名单|Unblock)$/i.test(item.label.trim())) {
-      directUnblockButton = {
-        label: item.label.trim(),
-        bounds: item.bounds,
-      };
+    if (/^(发私信|私信|发消息|Message)$/i.test(item.label.trim())) {
+      messageButton = { label: item.label.trim(), bounds: item.bounds };
       break;
     }
   }
 
-  // Detect top-right more/menu button (for optional fallback)
-  let topRightMenuButton = null;
-  for (const node of nodes) {
-    if (!node.bounds) continue;
-    const desc = (node.contentDesc || '').trim();
-    const inTopRight = node.bounds.top < sh * 0.14 && node.bounds.right > sw * 0.8;
-    if (inTopRight && (/更多|菜单|设置|more|menu/i.test(desc) || (node.clickable && node.bounds.width <= sw * 0.16))) {
-      topRightMenuButton = {
-        label: desc || 'more',
-        bounds: node.bounds,
-      };
-      if (/更多|菜单|more/i.test(desc)) break;
+  // Optional direct unblock button if present on non-bugged profiles
+  let directUnblockButton = null;
+  for (const item of visibleLabels) {
+    if (/^(取消拉黑|解除拉黑|移出黑名单|移除黑名单|Unblock)$/i.test(item.label.trim())) {
+      directUnblockButton = { label: item.label.trim(), bounds: item.bounds };
+      break;
     }
   }
 
-  // Determine profile presence (so we don't mistake a loading/blank screen for an active user)
+  // Compute header crop rect (top of screen down to action bar / notes tab) for crisp report evidence screenshot
+  const headerBottomY = messageButton
+    ? Math.min(sh, messageButton.bounds.bottom + 90)
+    : Math.round(sh * 0.44);
+  const headerCropRect = { left: 0, top: 0, right: sw, bottom: headerBottomY };
+
   const hasProfileCues =
     redIdFound ||
     nameDeactivated ||
+    Boolean(messageButton) ||
     Boolean(directUnblockButton) ||
-    visibleLabels.some((x) => /(关注|粉丝|获赞与收藏|你已拉黑|已拉黑对方|由于对方设置|笔记|收藏|赞过)/.test(x.label));
+    visibleLabels.some((x) => /(关注|粉丝|获赞与收藏|TA还没有发布笔记|你已拉黑|已拉黑对方|由于对方设置)/.test(x.label));
 
   if (!hasProfileCues) {
     return {
       pageType: 'unknown_or_loading',
       verdict: 'LOADING',
       signals: { nameDeactivated, redIdFound, redIdNull, redIdValue, hasRealRedId },
+      messageButton,
       directUnblockButton,
-      topRightMenuButton,
+      headerCropRect,
       rawTopTexts,
     };
   }
@@ -625,7 +570,6 @@ function analyzeProfileDetail(parsed, options = {}) {
     verdict = 'CONFIRMED_DEACTIVATED';
     reason = 'dual_signal_deactivated_name_and_null_red_id';
   } else if (nameDeactivated && hasRealRedId) {
-    // Crucial anti-spoof safeguard: user renamed themselves "用户已注销" but still has a real Red ID!
     verdict = 'ACTIVE';
     reason = 'spoofed_name_blocked_by_real_red_id';
   } else if (nameDeactivated && !redIdFound) {
@@ -649,19 +593,163 @@ function analyzeProfileDetail(parsed, options = {}) {
       redIdRawText,
       hasRealRedId,
     },
+    messageButton,
     directUnblockButton,
-    topRightMenuButton,
+    headerCropRect,
     rawTopTexts,
+  };
+}
+
+/**
+ * Step 3: Analyze Private Chat page (observed in real screen recording kf_05):
+ * - Shows chat input ("请友善发言..." / EditText) or "打个招呼吧~" / "只能发送1条消息"
+ * - Top-right "..." button opens Chat Settings page.
+ */
+function analyzeChatPage(parsed) {
+  const { nodes, screenSize } = parsed;
+  const sw = screenSize.width || 1080;
+  const sh = screenSize.height || 2340;
+
+  let hasChatCue = false;
+  let hasBottomInput = false;
+  let topRightMoreButton = null;
+
+  for (const node of nodes) {
+    const label = getNodeLabel(node);
+    if (/(请友善发言|发消息|打个招呼|只能发送1条消息|发送消息)/.test(label)) {
+      hasChatCue = true;
+    }
+    if (/EditText/i.test(node.className) && node.bounds && node.bounds.top > sh * 0.75) {
+      hasBottomInput = true;
+    }
+    if (node.bounds && node.bounds.top < sh * 0.15 && node.bounds.right > sw * 0.8) {
+      const desc = (node.contentDesc || '').trim();
+      const text = (node.text || '').trim();
+      const isMoreDesc = /更多|设置|聊天设置|菜单|more|setting/i.test(desc) || text === '...' || text === '···';
+      if (isMoreDesc || (node.clickable && node.bounds.width <= sw * 0.18 && node.bounds.height <= sh * 0.1)) {
+        if (!topRightMoreButton || isMoreDesc) {
+          topRightMoreButton = { label: desc || text || 'more', bounds: node.bounds, exact: isMoreDesc };
+        }
+      }
+    }
+  }
+
+  // Fallback tap coordinate for top-right "..." if icon node wasn't labeled clickable cleanly
+  if ((hasChatCue || hasBottomInput) && !topRightMoreButton) {
+    topRightMoreButton = {
+      label: 'top_right_fallback',
+      bounds: {
+        left: Math.round(sw * 0.88),
+        top: Math.round(sh * 0.06),
+        right: Math.round(sw * 0.98),
+        bottom: Math.round(sh * 0.12),
+        cx: Math.round(sw * 0.93),
+        cy: Math.round(sh * 0.09),
+      },
+      fallback: true,
+    };
+  }
+
+  return {
+    isChatPage: Boolean(hasChatCue || hasBottomInput),
+    topRightMoreButton,
+  };
+}
+
+/**
+ * Step 4 & 5: Analyze Chat Settings page (observed in real screen recording kf_06 & tail_t10.0s):
+ * - Contains row "加入黑名单" with a toggle switch on the right (RED/ON -> tap -> GREY/OFF + Toast "已解除拉黑")
+ * - Also contains "举报" and "清空聊天记录"
+ */
+function analyzeChatSettingsPage(parsed) {
+  const { nodes, screenSize } = parsed;
+  const sw = screenSize.width || 1080;
+  const sh = screenSize.height || 2340;
+
+  let blacklistLabelNode = null;
+  let hasClearChatLabel = false;
+  let hasReportLabel = false;
+  let unblockedToastVisible = false;
+
+  for (const node of nodes) {
+    const label = getNodeLabel(node);
+    if (!label) continue;
+    if (/^(加入黑名单|拉黑|移出黑名单|Add to Blacklist|Block)$/i.test(label) && node.bounds) {
+      blacklistLabelNode = node;
+    }
+    if (/^清空聊天记录$/i.test(label)) hasClearChatLabel = true;
+    if (/^举报$/i.test(label)) hasReportLabel = true;
+    if (/已解除拉黑|已移出黑名单|已取消拉黑/.test(label)) unblockedToastVisible = true;
+  }
+
+  const isChatSettingsPage = Boolean(blacklistLabelNode && (hasClearChatLabel || hasReportLabel));
+  if (!isChatSettingsPage) {
+    return {
+      isChatSettingsPage: false,
+      blacklistSwitch: null,
+      unblockedToastVisible,
+    };
+  }
+
+  // Find the Switch / CheckBox / right-side clickable toggle aligned horizontally with "加入黑名单"
+  const rowCy = blacklistLabelNode.bounds.cy;
+  const rowTol = Math.max(70, blacklistLabelNode.bounds.height * 1.4);
+
+  let switchNode = null;
+  for (const node of nodes) {
+    if (!node.bounds || node === blacklistLabelNode) continue;
+    if (Math.abs(node.bounds.cy - rowCy) > rowTol) continue;
+    if (node.bounds.left < sw * 0.65) continue;
+
+    const isSwitchClass = /Switch|CheckBox|ToggleButton/i.test(node.className) || node.checkable;
+    if (isSwitchClass) {
+      switchNode = node;
+      break;
+    }
+    if (node.clickable && node.bounds.width <= sw * 0.28 && node.bounds.height <= sh * 0.1) {
+      switchNode = node;
+    }
+  }
+
+  const blacklistSwitch = switchNode
+    ? {
+        className: switchNode.className,
+        checkable: switchNode.checkable,
+        checked: switchNode.checked,
+        bounds: switchNode.bounds,
+        source: 'node',
+      }
+    : {
+        className: 'fallback',
+        checkable: false,
+        checked: null,
+        bounds: {
+          left: Math.round(sw * 0.8),
+          top: Math.max(0, rowCy - 35),
+          right: Math.round(sw * 0.94),
+          bottom: Math.min(sh, rowCy + 35),
+          cx: Math.round(sw * 0.87),
+          cy: rowCy,
+        },
+        source: 'row-right-fallback',
+      };
+
+  return {
+    isChatSettingsPage: true,
+    blacklistLabelBounds: blacklistLabelNode.bounds,
+    blacklistSwitch,
+    unblockedToastVisible,
   };
 }
 
 module.exports = {
   DEFAULT_DEACTIVATED_NAMES,
-  DEFAULT_ACTION_LABELS,
   parseBounds,
   parseUiXml,
   detectRiskControl,
   detectConfirmDialog,
   extractBlacklistRows,
   analyzeProfileDetail,
+  analyzeChatPage,
+  analyzeChatSettingsPage,
 };

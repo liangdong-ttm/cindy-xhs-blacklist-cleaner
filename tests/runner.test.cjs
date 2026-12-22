@@ -4,17 +4,22 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
-const { createRunner } = require('../node/runner.cjs');
+const { createRunner, sortReportItems } = require('../node/runner.cjs');
 
-function createMockDevice(users, opts = {}) {
-  let state = 'list'; // 'list' | 'profile' | 'dialog' | 'risk'
+/**
+ * Full 5-screen simulator matching the real Xiaohongshu Android recording:
+ *   list (avatar+nickname only) -> profile (用户已注销 + 小红书号：(null) + 发私信)
+ *   -> chat (请友善发言 + top-right 更多) -> chat_settings (加入黑名单 Switch ON -> OFF + 已解除拉黑)
+ */
+function createRealFlowMockDevice(users, opts = {}) {
+  let state = 'list'; // 'list' | 'profile' | 'chat' | 'chat_settings' | 'risk'
   let scrollOffset = 0;
   let currentUser = null;
-  let pendingRemoveUser = null;
-  let foregroundPkg = 'com.xingin.xhs';
+  let switchOn = true;
+  let toastVisible = false;
   const unblockedIds = [];
   const tappedProfiles = [];
-  const pageSize = 3;
+  const pageSize = 4;
 
   function visibleUsers() {
     return users.filter((u) => !u.removed).slice(scrollOffset, scrollOffset + pageSize);
@@ -24,22 +29,21 @@ function createMockDevice(users, opts = {}) {
     const rows = visibleUsers();
     const rowsXml = rows
       .map((u, idx) => {
-        const top = 220 + idx * 180;
-        const bottom = top + 160;
+        const top = 220 + idx * 170;
+        const bottom = top + 150;
         return `
           <node index="${idx}" text="" class="android.view.ViewGroup" clickable="true" bounds="[0,${top}][1080,${bottom}]">
-            <node index="0" text="" class="android.widget.ImageView" bounds="[40,${top + 20}][160,${bottom - 20}]" />
-            <node index="1" text="${u.listName}" class="android.widget.TextView" bounds="[190,${top + 40}][700,${top + 110}]" />
-            <node index="2" text="移除" class="android.widget.TextView" clickable="true" bounds="[860,${top + 40}][1040,${top + 120}]" />
+            <node index="0" text="" class="android.widget.ImageView" bounds="[40,${top + 20}][150,${bottom - 20}]" />
+            <node index="1" text="${u.listName}" class="android.widget.TextView" bounds="[180,${top + 45}][700,${top + 105}]" />
           </node>`;
       })
       .join('\n');
 
     return `<?xml version='1.0' encoding='UTF-8' ?>
     <hierarchy rotation="0">
-      <node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">
+      <node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,2340]">
         <node text="黑名单" class="android.widget.TextView" bounds="[460,100][620,180]" />
-        <node text="" class="androidx.recyclerview.widget.RecyclerView" scrollable="true" bounds="[0,220][1080,2300]">
+        <node text="" class="androidx.recyclerview.widget.RecyclerView" scrollable="true" bounds="[0,220][1080,2260]">
           ${rowsXml}
         </node>
       </node>
@@ -47,40 +51,57 @@ function createMockDevice(users, opts = {}) {
   }
 
   function renderProfileXml(u) {
-    const unblockBtn = u.profileHasDirectUnblock
-      ? `<node text="取消拉黑" class="android.widget.TextView" clickable="true" bounds="[700,620][1000,700]" />`
-      : '';
     return `<?xml version='1.0' encoding='UTF-8' ?>
     <hierarchy rotation="0">
-      <node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">
+      <node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,2340]">
         <node text="${u.profileName}" class="android.widget.TextView" bounds="[240,340][640,410]" />
         ${u.redIdLine ? `<node text="${u.redIdLine}" class="android.widget.TextView" bounds="[240,420][700,480]" />` : ''}
-        <node text="你已拉黑对方" class="android.widget.TextView" bounds="[200,900][800,960]" />
-        ${unblockBtn}
+        <node text="0 关注" class="android.widget.TextView" bounds="[40,540][180,590]" />
+        <node text="关注" class="android.widget.TextView" clickable="true" bounds="[40,630][480,720]" />
+        <node text="发私信" class="android.widget.TextView" clickable="true" bounds="[500,630][920,720]" />
       </node>
     </hierarchy>`;
   }
 
-  function renderDialogXml() {
+  function renderChatXml(u) {
     return `<?xml version='1.0' encoding='UTF-8' ?>
     <hierarchy rotation="0">
-      <node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">
-        <node text="确定解除拉黑该用户吗？" class="android.widget.TextView" bounds="[180,1000][900,1080]" />
-        <node text="取消" class="android.widget.Button" clickable="true" bounds="[160,1200][500,1300]" />
-        <node text="解除拉黑" class="android.widget.Button" clickable="true" bounds="[560,1200][920,1300]" />
+      <node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,2340]">
+        <node text="${u.profileName}" class="android.widget.TextView" bounds="[180,120][480,185]" />
+        <node content-desc="更多" class="android.widget.ImageView" clickable="true" bounds="[940,110][1040,195]" />
+        <node text="对方关注或回复你之前，只能发送1条消息" class="android.widget.TextView" bounds="[160,260][920,310]" />
+        <node text="请友善发言..." class="android.widget.EditText" bounds="[140,2140][860,2240]" />
+      </node>
+    </hierarchy>`;
+  }
+
+  function renderChatSettingsXml(u) {
+    return `<?xml version='1.0' encoding='UTF-8' ?>
+    <hierarchy rotation="0">
+      <node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,2340]">
+        <node text="${u.profileName}" class="android.widget.TextView" bounds="[400,520][680,585]" />
+        <node text="加入黑名单" class="android.widget.TextView" bounds="[60,780][340,850]" />
+        <node class="android.widget.Switch" checkable="true" checked="${switchOn ? 'true' : 'false'}" clickable="true" bounds="[860,780][1020,850]" />
+        <node text="举报" class="android.widget.TextView" bounds="[60,920][200,980]" />
+        <node text="清空聊天记录" class="android.widget.TextView" bounds="[60,1080][340,1140]" />
+        ${toastVisible ? '<node text="已解除拉黑" class="android.widget.TextView" bounds="[380,1120][700,1190]" />' : ''}
       </node>
     </hierarchy>`;
   }
 
   const adb = {
     async getForegroundApp() {
-      return { packageName: foregroundPkg, activity: '.BlacklistActivity', isXhs: foregroundPkg === 'com.xingin.xhs' };
+      return { packageName: 'com.xingin.xhs', activity: '.BlacklistActivity', isXhs: true };
+    },
+    async captureScreenshotDataUrl() {
+      return 'data:image/jpeg;base64,MOCKSHOT';
     },
     async dumpUiXml() {
       if (state === 'risk') {
         return `<?xml version='1.0' encoding='UTF-8' ?><hierarchy><node text="请完成安全验证" bounds="[100,800][980,900]" /></hierarchy>`;
       }
-      if (state === 'dialog') return renderDialogXml();
+      if (state === 'chat_settings' && currentUser) return renderChatSettingsXml(currentUser);
+      if (state === 'chat' && currentUser) return renderChatXml(currentUser);
       if (state === 'profile' && currentUser) return renderProfileXml(currentUser);
       return renderListXml();
     },
@@ -88,47 +109,31 @@ function createMockDevice(users, opts = {}) {
       if (state === 'list') {
         const rows = visibleUsers();
         for (let idx = 0; idx < rows.length; idx++) {
-          const top = 220 + idx * 180;
-          const bottom = top + 160;
+          const top = 220 + idx * 170;
+          const bottom = top + 150;
           if (y >= top && y <= bottom) {
-            if (x >= 840) {
-              // Clicked right-side remove button
-              pendingRemoveUser = rows[idx];
-              if (opts.requireConfirmDialog) {
-                state = 'dialog';
-              } else {
-                pendingRemoveUser.removed = true;
-                unblockedIds.push(pendingRemoveUser.id);
-              }
-            } else {
-              // Clicked avatar/profile
-              currentUser = rows[idx];
-              tappedProfiles.push(currentUser.id);
-              if (opts.triggerRiskOnId === currentUser.id) {
-                state = 'risk';
-              } else {
-                state = 'profile';
-              }
-            }
+            currentUser = rows[idx];
+            tappedProfiles.push(currentUser.id);
+            switchOn = true;
+            toastVisible = false;
+            state = opts.triggerRiskOnId === currentUser.id ? 'risk' : 'profile';
             return;
           }
         }
       } else if (state === 'profile') {
-        if (currentUser?.profileHasDirectUnblock && y >= 600 && y <= 720 && x >= 680) {
-          pendingRemoveUser = currentUser;
-          if (opts.requireConfirmDialog) {
-            state = 'dialog';
-          } else {
-            currentUser.removed = true;
-            unblockedIds.push(currentUser.id);
-          }
+        if (x >= 490 && x <= 930 && y >= 620 && y <= 730) {
+          state = 'chat';
         }
-      } else if (state === 'dialog') {
-        if (x >= 540 && y >= 1180 && y <= 1320 && pendingRemoveUser) {
-          pendingRemoveUser.removed = true;
-          unblockedIds.push(pendingRemoveUser.id);
-          pendingRemoveUser = null;
-          state = currentUser && currentUser.profileHasDirectUnblock ? 'profile' : 'list';
+      } else if (state === 'chat') {
+        if (x >= 920 && y <= 210) {
+          state = 'chat_settings';
+        }
+      } else if (state === 'chat_settings') {
+        if (x >= 840 && y >= 760 && y <= 870 && switchOn && currentUser) {
+          switchOn = false;
+          toastVisible = true;
+          currentUser.removed = true;
+          unblockedIds.push(currentUser.id);
         }
       }
     },
@@ -141,100 +146,100 @@ function createMockDevice(users, opts = {}) {
       }
     },
     async pressBack() {
-      if (state === 'profile' || state === 'dialog') {
+      if (state === 'chat_settings') {
+        state = 'chat';
+        toastVisible = false;
+      } else if (state === 'chat') {
+        state = 'profile';
+      } else if (state === 'profile') {
         currentUser = null;
-        pendingRemoveUser = null;
         state = 'list';
       }
     },
   };
 
-  return {
-    adb,
-    unblockedIds,
-    tappedProfiles,
-    setForeground(pkg) {
-      foregroundPkg = pkg;
-    },
-  };
+  return { adb, unblockedIds, tappedProfiles };
 }
 
-test('dry_run verifies profiles across pages, caches active users, and unblocks nobody', async () => {
+test('Phase 1 scan builds sorted report with screenshots (deactivated first) and unblocks nobody', async () => {
   const users = [
-    { id: 'u1', listName: '活跃用户1', profileName: '活跃用户1', redIdLine: '小红书号：111222333' },
-    { id: 'u2', listName: '旧昵称注销2', profileName: '用户已注销', redIdLine: '小红书号：(null)' },
-    { id: 'u3', listName: '伪装注销3', profileName: '用户已注销', redIdLine: '小红书号：999888777' },
-    { id: 'u4', listName: '单信号疑似4', profileName: '用户已注销', redIdLine: '' },
+    { id: 'u1', listName: '绒绒大王', profileName: '绒绒大王', redIdLine: '小红书号：111222333' },
+    { id: 'u2', listName: '用户已注销', profileName: '用户已注销', redIdLine: '小红书号：(null)' },
+    { id: 'u3', listName: '伪装注销者', profileName: '用户已注销', redIdLine: '小红书号：999888777' },
+    { id: 'u4', listName: '单信号异常', profileName: '用户已注销', redIdLine: '' },
   ];
-  const mock = createMockDevice(users);
+  const mock = createRealFlowMockDevice(users);
   let tick = 1000;
-  const runner = createRunner(mock.adb, {
-    sleep: async () => {
-      tick += 50;
-    },
-    now: () => tick,
-    rng: () => 0.5,
-  });
+  const runner = createRunner(mock.adb, { sleep: async () => { tick += 50; }, now: () => tick, rng: () => 0.5 });
 
-  const job = await runner.runBatchSync({ mode: 'dry_run', maxInspect: 20 });
+  const job = await runner.runBatchSync({ mode: 'scan', scanScope: 'full', maxInspect: 20, captureScreenshots: true });
   assert.equal(job.status, 'completed');
   assert.equal(job.stats.checked, 4);
   assert.equal(job.stats.deactivated, 1);
   assert.equal(job.stats.unblocked, 0);
-  assert.equal(job.stats.active, 2); // u1 + u3 (spoof blocked!)
-  assert.equal(job.stats.suspected, 1); // u4 (fail-closed!)
   assert.deepEqual(mock.unblockedIds, []);
-  assert.equal(job.newActiveKeys.length, 2);
+
+  // Verify sorting puts CONFIRMED_DEACTIVATED first, SUSPECTED_REVIEW second, ACTIVE last
+  assert.equal(job.items[0].verdict, 'CONFIRMED_DEACTIVATED');
+  assert.equal(job.items[0].profileScreenshot, 'data:image/jpeg;base64,MOCKSHOT');
+  assert.equal(job.items[1].verdict, 'SUSPECTED_REVIEW');
+  assert.equal(job.items[2].verdict, 'ACTIVE');
 });
 
-test('clean mode unblocks ONLY dual-signal confirmed deactivated users and skips cached active users', async () => {
+test('Phase 2 delete_selected executes real 5-step IM switch flow ONLY on selected deactivated accounts', async () => {
   const users = [
-    { id: 'u1', listName: '活跃用户1', profileName: '活跃用户1', redIdLine: '小红书号：111222333' },
-    { id: 'u2', listName: '注销2_列表按钮移除', profileName: '用户已注销', redIdLine: '小红书号：(null)', profileHasDirectUnblock: false },
-    { id: 'u3', listName: '注销3_详情页直点移除', profileName: '用户已注销', redIdLine: '小红书号：(null)', profileHasDirectUnblock: true },
-    { id: 'u4', listName: '伪装注销4', profileName: '用户已注销', redIdLine: '小红书号：888777666' },
+    { id: 'u1', listName: '绒绒大王', profileName: '绒绒大王', redIdLine: '小红书号：111222333' },
+    { id: 'u2', listName: '用户已注销', profileName: '用户已注销', redIdLine: '小红书号：(null)' },
+    { id: 'u3', listName: '麻辣香菜', profileName: '麻辣香菜', redIdLine: '小红书号：777666555' },
   ];
 
-  // First pass dry_run to gather cached active keys
-  const mock1 = createMockDevice(structuredClone(users), { requireConfirmDialog: true });
+  // Phase 1 fast_named scan: skips 绒绒大王 and 麻辣香菜 without tapping into their profiles!
+  const mock1 = createRealFlowMockDevice(structuredClone(users));
   let tick = 1000;
   const r1 = createRunner(mock1.adb, { sleep: async () => { tick += 50; }, now: () => tick, rng: () => 0.5 });
-  const dryJob = await r1.runBatchSync({ mode: 'dry_run', maxInspect: 10 });
-  assert.equal(dryJob.newActiveKeys.length, 2);
+  const scanJob = await r1.runBatchSync({ mode: 'scan', scanScope: 'fast_named', maxInspect: 20 });
+  assert.deepEqual(mock1.tappedProfiles, ['u2']);
+  const confirmed = scanJob.items.filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED');
+  assert.equal(confirmed.length, 1);
 
-  // Second pass clean with cachedActiveKeys -> active users u1 & u4 should be skipped without tapping profiles!
-  const mock2 = createMockDevice(structuredClone(users), { requireConfirmDialog: true });
+  // Phase 2 delete_selected: unblocks u2 via Profile -> 发私信 -> ... -> 加入黑名单 Switch OFF!
+  const mock2 = createRealFlowMockDevice(structuredClone(users));
   const r2 = createRunner(mock2.adb, { sleep: async () => { tick += 50; }, now: () => tick, rng: () => 0.5 });
-  const cleanJob = await r2.runBatchSync({
-    mode: 'clean',
-    maxInspect: 10,
+  const delJob = await r2.runBatchSync({
+    mode: 'delete_selected',
+    selectedRowKeys: confirmed.map((c) => c.rowKey),
+    selectedDisplayNames: confirmed.map((c) => c.displayName),
     batchRemoveLimit: 10,
-    cachedActiveKeys: dryJob.newActiveKeys,
   });
 
-  assert.equal(cleanJob.status, 'completed');
-  assert.equal(cleanJob.stats.skippedCached, 2);
-  assert.equal(cleanJob.stats.unblocked, 2);
-  assert.deepEqual(mock2.unblockedIds, ['u2', 'u3']);
-  assert.deepEqual(mock2.tappedProfiles, ['u2', 'u3']);
+  assert.equal(delJob.status, 'completed');
+  assert.equal(delJob.stats.unblocked, 1);
+  assert.deepEqual(mock2.unblockedIds, ['u2']);
+  assert.equal(delJob.items[0].unblockMethod, 'im_chat_settings_switch');
 });
 
-test('clean mode halts immediately on risk control prompt', async () => {
-  const users = [
-    { id: 'u1', listName: '触发风控1', profileName: '用户已注销', redIdLine: '小红书号：(null)' },
-    { id: 'u2', listName: '不应触碰2', profileName: '用户已注销', redIdLine: '小红书号：(null)' },
-  ];
-  const mock = createMockDevice(users, { triggerRiskOnId: 'u1' });
+test('risk control mid-run halts immediately with zero unblocks', async () => {
+  const users = [{ id: 'u1', listName: '用户已注销', profileName: '用户已注销', redIdLine: '小红书号：(null)' }];
+  const mock = createRealFlowMockDevice(users, { triggerRiskOnId: 'u1' });
   let tick = 1000;
   const runner = createRunner(mock.adb, { sleep: async () => { tick += 50; }, now: () => tick, rng: () => 0.5 });
 
-  const job = await runner.runBatchSync({ mode: 'clean', maxInspect: 10 });
+  const job = await runner.runBatchSync({ mode: 'clean', scanScope: 'fast_named', maxInspect: 10 });
   assert.equal(job.status, 'stopped');
   assert.equal(job.stopReason, 'RISK_CONTROL_DETECTED');
   assert.deepEqual(mock.unblockedIds, []);
 });
 
-test('worker.cjs JSON-RPC stdio responds to adb/status and rejects unknown method', async () => {
+test('sortReportItems ranks deactivated ahead of review and active', () => {
+  const sorted = sortReportItems([
+    { orderIndex: 0, verdict: 'ACTIVE' },
+    { orderIndex: 1, verdict: 'SUSPECTED_REVIEW' },
+    { orderIndex: 2, verdict: 'CONFIRMED_DEACTIVATED' },
+  ]);
+  assert.deepEqual(sorted.map((x) => x.verdict), ['CONFIRMED_DEACTIVATED', 'SUSPECTED_REVIEW', 'ACTIVE']);
+});
+
+test('worker.cjs JSON-RPC stdio responds to adb/status and unknown method', async () => {
   const workerPath = path.resolve(__dirname, '../node/worker.cjs');
   const child = spawn(process.execPath, [workerPath], { stdio: ['pipe', 'pipe', 'pipe'] });
 

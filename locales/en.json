@@ -1,7 +1,7 @@
 {
   "name": "XHS Blacklist Cleaner",
-  "description": "Inspect Xiaohongshu blocked user profiles on Android, verify deactivated accounts via dual signals, and unblock them safely in slow batches.",
-  "whenToUse": "When the user wants to clean up their Xiaohongshu blacklist, find deactivated blocked accounts, or remove cancelled users from the blocklist",
+  "description": "Scan Xiaohongshu blocked accounts on Android, verify deactivated profiles with screenshot evidence, and unblock selected accounts via chat settings.",
+  "whenToUse": "When the user wants to clean up their Xiaohongshu blacklist, generate a visual report of deactivated blocked accounts, or unblock cancelled users",
   "panel": {
     "title": "XHS Blacklist Cleaner"
   },
@@ -20,7 +20,7 @@
       }
     },
     "xhs_blacklist_inspect_screen": {
-      "description": "Read-only inspection of the current Android UI tree to identify blacklist rows or user profile deactivation signals.",
+      "description": "Read-only inspection of the current Android UI tree to identify blacklist list, profile detail, chat, or chat settings screens.",
       "parameters": {
         "/properties/adbPath": {
           "title": "Custom adb path",
@@ -41,15 +41,19 @@
       }
     },
     "xhs_blacklist_run_batch": {
-      "description": "Run a bounded verification (dry_run) or safe unblock batch (clean) on the Xiaohongshu blacklist screen.",
+      "description": "Run a bounded read-only scan or safe unblock batch (via Message -> Chat Settings -> Blacklist switch OFF) on Xiaohongshu.",
       "parameters": {
         "/properties/mode": {
           "title": "Run mode",
-          "description": "dry_run verifies profiles without unblocking; clean unblocks confirmed deactivated accounts."
+          "description": "scan builds a verification list without unblocking; clean unblocks dual-signal confirmed deactivated users."
+        },
+        "/properties/scanScope": {
+          "title": "Scan scope",
+          "description": "fast_named checks rows labeled deactivated first; full opens every uncached user profile."
         },
         "/properties/maxInspect": {
           "title": "Max users to inspect",
-          "description": "1–30 per tool call; use the plugin panel for large 1500-user resumable runs."
+          "description": "1–30 per tool call; use the plugin console panel for large 1,500-user screenshot reports."
         },
         "/properties/batchRemoveLimit": {
           "title": "Max unblocks per batch",
@@ -58,10 +62,6 @@
         "/properties/strictDualSignal": {
           "title": "Strict dual-signal verification",
           "description": "Default true: require both deactivated name and null Red ID."
-        },
-        "/properties/unblockStrategy": {
-          "title": "Unblock strategy",
-          "description": "auto prefers a direct profile unblock button and falls back to the list row button."
         },
         "/properties/serial": {
           "title": "Device serial",
