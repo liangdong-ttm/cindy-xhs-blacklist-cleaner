@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>小红书黑名单清理</title>
+  <link rel="stylesheet" href="/panel.css">
+</head>
+<body>
+  <div class="app">
+    <header class="hero">
+      <div class="hero-main">
+        <div class="hero-title-row">
+          <h1 id="t-title">小红书黑名单清理</h1>
+          <span class="pill pill-accent" id="t-badge">双信号核验 · 准确率优先</span>
+        </div>
+        <p class="subtitle" id="t-subtitle">
+          由于黑名单列表本身不显示注销状态，工具会自动点进头像核验详情页「用户已注销 + 小红书号：(null)」，确认后再取消拉黑；已查活跃账号本地缓存，支持 1500 人断点续跑。
+        </p>
+      </div>
+      <div class="hero-actions">
+        <button class="btn btn-secondary" id="btn-refresh-device" type="button">刷新设备</button>
+        <button class="btn btn-secondary" id="btn-inspect" type="button">探测当前屏</button>
+      </div>
+    </header>
+
+    <section class="grid-top">
+      <div class="card">
+        <div class="card-head">
+          <h2 id="t-device-card">1. Android 设备连接</h2>
+          <span class="status-dot" id="device-status-pill">未检测</span>
+        </div>
+        <div class="device-meta" id="device-meta">点击「刷新设备」检查本机 adb 与已连接的 Android 手机 / 模拟器。</div>
+        <div class="field-row">
+          <label class="field">
+            <span id="t-label-device">目标设备</span>
+            <select id="select-device">
+              <option value="">自动选择首台就绪设备</option>
+            </select>
+          </label>
+          <label class="field">
+            <span id="t-label-adb">自定义 adb 路径（留空自动查找）</span>
+            <input id="input-adb-path" type="text" placeholder="自动识别 Cindy 托管 / Android SDK / PATH">
+          </label>
+        </div>
+        <div class="hint-box" id="t-prep-hint">
+          操作前请先在手机小红书进入：<strong>我 → 设置 → 隐私设置 → 黑名单</strong>。若未装 adb，可在 Cindy「设置 → 自动操作」中启用 Android 连接。
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 id="t-config-card">2. 准确率与效率策略</h2>
+          <span class="pill" id="cache-badge">已缓存活跃账号：0</span>
+        </div>
+        <div class="field-grid">
+          <label class="field">
+            <span id="t-label-mode">执行模式</span>
+            <select id="select-mode">
+              <option value="dry_run">只读核验（Dry-Run，先验证不取消拉黑）</option>
+              <option value="clean">核验并取消拉黑（双信号确认后移除）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span id="t-label-strategy">取消拉黑方式</span>
+            <select id="select-strategy">
+              <option value="auto">自动（优先详情页直点，否则退回列表点按钮）</option>
+              <option value="list_button">始终退回黑名单列表点同行按钮</option>
+            </select>
+          </label>
+          <label class="field">
+            <span id="t-label-max-inspect">本轮最多核验人数（1–1500）</span>
+            <input id="input-max-inspect" type="number" min="1" max="1500" value="50">
+          </label>
+          <label class="field">
+            <span id="t-label-batch-remove">单批最多移除人数（防风控）</span>
+            <input id="input-batch-remove" type="number" min="1" max="100" value="20">
+          </label>
+          <label class="field">
+            <span id="t-label-min-delay">移除后最短间隔 (ms)</span>
+            <input id="input-min-delay" type="number" min="500" max="15000" value="1500">
+          </label>
+          <label class="field">
+            <span id="t-label-max-delay">移除后最长间隔 (ms)</span>
+            <input id="input-max-delay" type="number" min="800" max="20000" value="3000">
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <label class="checkbox-label">
+            <input id="chk-strict-dual" type="checkbox" checked>
+            <span id="t-strict-dual">严格双信号（必须同时命中「用户已注销」与「小红书号：(null)」，防昵称伪装误删）</span>
+          </label>
+          <label class="checkbox-label">
+            <input id="chk-skip-cached" type="checkbox" checked>
+            <span id="t-skip-cached">断点续跑：自动跳过此前已核验的活跃账号</span>
+          </label>
+        </div>
+
+        <div class="action-bar">
+          <button class="btn btn-primary" id="btn-start" type="button">开始执行</button>
+          <button class="btn btn-danger" id="btn-stop" type="button" disabled>立即停止</button>
+          <button class="btn btn-ghost" id="btn-save-cfg" type="button">保存参数</button>
+          <button class="btn btn-ghost" id="btn-clear-cache" type="button">清空活跃缓存</button>
+          <button class="btn btn-ghost" id="btn-export" type="button">导出 JSON</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="stats-strip">
+      <div class="stat-tile">
+        <div class="stat-label" id="t-stat-status">运行状态</div>
+        <div class="stat-value" id="stat-status">空闲</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label" id="t-stat-checked">已核验详情</div>
+        <div class="stat-value" id="stat-checked">0</div>
+      </div>
+      <div class="stat-tile stat-ok">
+        <div class="stat-label" id="t-stat-deactivated">确认已注销</div>
+        <div class="stat-value" id="stat-deactivated">0</div>
+      </div>
+      <div class="stat-tile stat-accent">
+        <div class="stat-label" id="t-stat-unblocked">已取消拉黑</div>
+        <div class="stat-value" id="stat-unblocked">0</div>
+      </div>
+      <div class="stat-tile stat-warn">
+        <div class="stat-label" id="t-stat-suspected">单信号待核对</div>
+        <div class="stat-value" id="stat-suspected">0</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label" id="t-stat-skipped">缓存跳过活跃</div>
+        <div class="stat-value" id="stat-skipped">0</div>
+      </div>
+    </section>
+
+    <section class="card hidden" id="inspect-card">
+      <div class="card-head">
+        <h2 id="t-inspect-card">当前屏实机探测结果（校准视图）</h2>
+        <button class="btn btn-ghost btn-sm" id="btn-close-inspect" type="button">收起</button>
+      </div>
+      <div class="inspect-layout">
+        <div class="inspect-summary" id="inspect-summary"></div>
+        <div class="inspect-shot-wrap hidden" id="inspect-shot-wrap">
+          <img id="inspect-shot" alt="Device screen preview">
+        </div>
+      </div>
+    </section>
+
+    <section class="grid-bottom">
+      <div class="card">
+        <div class="card-head">
+          <h2 id="t-results-card">命中记录（已注销 / 待核对）</h2>
+          <span class="muted" id="results-count">0 条</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th id="t-col-name">列表昵称</th>
+                <th id="t-col-verdict">判定结果</th>
+                <th id="t-col-evidence">详情页双信号证据</th>
+                <th id="t-col-action">动作</th>
+              </tr>
+            </thead>
+            <tbody id="results-tbody">
+              <tr><td colspan="4" class="empty-cell" id="t-empty-results">尚无记录。建议先用「只读核验」试跑 10–20 人。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 id="t-logs-card">实时运行日志</h2>
+          <span class="muted" id="current-target-label"></span>
+        </div>
+        <div class="log-box" id="log-box">
+          <div class="log-empty" id="t-empty-logs">等待开始...</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="/panel.js"></script>
+</body>
+</html>
