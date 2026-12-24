@@ -89,13 +89,22 @@ async function ensureMirrorBinary() {
 }
 
 /**
- * Strip minor Vision OCR trailing punctuation noise (e.g. "黑名单.", "YOYO.", "小羊•")
+ * Strip minor Vision OCR trailing punctuation / emoji-artifact noise (e.g. "黑名单.", "YOYO.", "魔镜'", "小羊•")
  */
 function cleanOcrLabel(text) {
   return String(text || '')
     .trim()
-    .replace(/[·•.。,，]+$/g, '')
+    .replace(/^[\s'"’‘`^~*•·.。,，]+/g, '')
+    .replace(/[\s'"’‘`^~*•·.。,，]+$/g, '')
     .trim();
+}
+
+function stableRowKey(displayName, dupIdx) {
+  // Normalize across stray punctuation/symbol jitter (e.g. "魔镜" vs "魔镜'" vs "魔镜🌴")
+  const norm = cleanOcrLabel(displayName)
+    .replace(/[^\p{L}\p{N}]+/gu, '')
+    .toLowerCase() || cleanOcrLabel(displayName);
+  return crypto.createHash('sha1').update(`${norm}#${dupIdx}`).digest('hex').slice(0, 12);
 }
 
 function isDeactivatedName(text, extraNames = []) {
@@ -122,16 +131,27 @@ function detectMirrorRisk(lines) {
 }
 
 function detectMirrorPaused(lines) {
-  const texts = (lines || []).map((l) => String(l.text || '').trim()).filter(Boolean);
-  const pausedLine = texts.find(
-    (t) =>
-      /^(连接暂停|iPhone\s*正在使用中|无法连接到\s*iPhone|Connection Paused|iPhone in Use)$/i.test(t) ||
-      /(连接暂停|iPhone\s*正在使用中|Connection Paused|iPhone in Use)/i.test(t)
-  );
-  if (pausedLine) {
-    return { paused: true, matchedText: pausedLine };
+  const all = lines || [];
+  if (all.length === 0) {
+    return { paused: true, reason: 'SCREEN_BLANK_OR_ASLEEP', matchedText: '画面为空/已息屏', resumeButton: null };
   }
-  return { paused: false, matchedText: null };
+  const pausedLine = all.find((l) => {
+    const t = String(l.text || '').trim();
+    return (
+      /^(连接暂停|iPhone\s*正在使用中|无法连接到\s*iPhone|Connection Paused|iPhone in Use|轻点以解锁|使用触控\s*ID|输入密码)$/i.test(t) ||
+      /(连接暂停|iPhone\s*正在使用中|Connection Paused|iPhone in Use|无法连接到)/i.test(t)
+    );
+  });
+  if (pausedLine) {
+    const resumeLine = all.find((l) => /^(继续|重新连接|重试|Resume|Try Again)$/i.test(cleanOcrLabel(l.text)));
+    return {
+      paused: true,
+      reason: 'MIRROR_PAUSED_OVERLAY',
+      matchedText: String(pausedLine.text || '').trim(),
+      resumeButton: resumeLine ? { label: cleanOcrLabel(resumeLine.text), relTap: { x: resumeLine.relCx, y: resumeLine.relCy } } : null,
+    };
+  }
+  return { paused: false, reason: null, matchedText: null, resumeButton: null };
 }
 
 /**
@@ -192,9 +212,10 @@ function parseMirrorBlacklistRows(lines, options = {}) {
   const nameCounts = new Map();
   const rows = grouped.map((g, idx) => {
     const displayName = cleanOcrLabel(g.text) || g.text;
-    const dup = nameCounts.get(displayName) || 0;
-    nameCounts.set(displayName, dup + 1);
-    const rowKey = crypto.createHash('sha1').update(`${displayName}#${dup}`).digest('hex').slice(0, 12);
+    const normKey = displayName.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase() || displayName;
+    const dup = nameCounts.get(normKey) || 0;
+    nameCounts.set(normKey, dup + 1);
+    const rowKey = stableRowKey(displayName, dup);
     return {
       index: idx,
       rowKey,

@@ -271,9 +271,11 @@ test('createMirrorRunner stops immediately on risk control captcha', async () =>
   assert.equal(job.stopReason, 'RISK_CONTROL_DETECTED');
 });
 
-test('createMirrorRunner detects iPhone Mirroring paused overlay cleanly', async () => {
+test('createMirrorRunner detects iPhone Mirroring paused overlay and auto-resume fallback cleanly', async () => {
+  let clickCount = 0;
   const mockClient = {
     async focus() { return { ok: true }; },
+    async click() { clickCount++; return { ok: true }; },
     async capture() {
       return {
         ok: true,
@@ -290,6 +292,15 @@ test('createMirrorRunner detects iPhone Mirroring paused overlay cleanly', async
   assert.equal(insp.blacklist.rowCount, 0);
 
   const job = await runner.runBatchSync({ mode: 'scan', maxInspect: 5 });
+  assert.equal(clickCount, 1); // Tried clicking "继续" once
   assert.equal(job.status, 'stopped');
   assert.equal(job.stopReason, 'MIRROR_PAUSED');
+});
+
+test('stableRowKey deduplicates OCR emoji/apostrophe jitter (e.g. 魔镜 vs 魔镜\')', () => {
+  const a = parseMirrorBlacklistRows([line('黑名单', 0.42, 0.11, 0.16, 0.03), line('魔镜', 0.22, 0.18, 0.12, 0.03)]);
+  const b = parseMirrorBlacklistRows([line('黑名单.', 0.42, 0.11, 0.16, 0.03), line("魔镜'", 0.22, 0.18, 0.12, 0.03)]);
+  assert.equal(a.rows[0].displayName, '魔镜');
+  assert.equal(b.rows[0].displayName, '魔镜');
+  assert.equal(a.rows[0].rowKey, b.rows[0].rowKey);
 });

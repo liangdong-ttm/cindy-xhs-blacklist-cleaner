@@ -491,7 +491,15 @@
       } else {
         $('inspect-shot-wrap').classList.add('hidden');
       }
-      appendLocalLog('info', `探测当前屏完成：${data.detectedPage}${timing}`);
+      if (data.detectedPage === 'mirror_paused') {
+        setStatusPill('warn', isEn ? 'Mirror Paused' : '镜像已息屏/暂停');
+        $('device-meta').textContent = isEn
+          ? 'iPhone Mirroring is paused or asleep. Click Resume / unlock iPhone Mirroring first.'
+          : `检测到 iPhone 镜像处于「${data.paused?.matchedText || '连接暂停/息屏'}」状态，请先点亮或点击镜像窗口里的「继续」再运行。`;
+        appendLocalLog('warn', $('device-meta').textContent);
+      } else {
+        appendLocalLog('info', `探测当前屏完成：${data.detectedPage}${timing}`);
+      }
     } catch (err) {
       appendLocalLog('error', err.message || String(err));
     } finally {

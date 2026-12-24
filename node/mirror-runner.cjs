@@ -419,11 +419,26 @@ function createMirrorRunner(mirrorClient, options = {}) {
 
         const paused = detectMirrorPaused(cap.lines || []);
         if (paused.paused) {
+          // If Apple's "连接暂停" overlay shows a "继续" button, try auto-waking once before stopping!
+          if (paused.resumeButton?.relTap && !job._retriedResumeOnThisStep) {
+            job._retriedResumeOnThisStep = true;
+            pushLog(job, 'warn', `检测到 iPhone 镜像处于「${paused.matchedText}」，尝试自动点击「${paused.resumeButton.label}」唤醒连接...`);
+            await mirrorClient.click(paused.resumeButton.relTap.x, paused.resumeButton.relTap.y);
+            await sleep(2200);
+            continue;
+          }
           job.status = 'stopped';
-          job.stopReason = 'MIRROR_PAUSED';
-          pushLog(job, 'warn', `检测到 iPhone 镜像处于「${paused.matchedText}」状态，请在镜像窗口点击「继续」恢复连接后再运行`);
+          job.stopReason = paused.reason === 'SCREEN_BLANK_OR_ASLEEP' ? 'MIRROR_ASLEEP' : 'MIRROR_PAUSED';
+          pushLog(
+            job,
+            'error',
+            paused.reason === 'SCREEN_BLANK_OR_ASLEEP'
+              ? '检测到 iPhone 镜像已息屏或黑屏（无文字画面），请点亮/解锁 iPhone 镜像并停留在小红书「黑名单」页后再继续'
+              : `检测到 iPhone 镜像处于「${paused.matchedText}」状态且未能自动唤醒，请在镜像窗口手动点击「继续」/解锁后再运行`
+          );
           break;
         }
+        job._retriedResumeOnThisStep = false;
         const risk = detectMirrorRisk(cap.lines || []);
         if (risk.triggered) {
           job.status = 'stopped';

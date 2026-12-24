@@ -533,7 +533,8 @@ func doFocus(win: MirrorWin) -> [String: Any] {
         app.activate(options: [.activateIgnoringOtherApps])
     }
     usleep(80_000)
-    let safePt = CGPoint(x: win.x + win.w * 0.5, y: win.y + win.h * 0.122)
+    // Click safe neutral bottom-right margin inside window (neither top bezel titlebar nor iOS scrollsToTop!)
+    let safePt = CGPoint(x: win.x + win.w * 0.92, y: win.y + win.h * 0.94)
     if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: safePt, mouseButton: .left),
        let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: safePt, mouseButton: .left),
        let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: safePt, mouseButton: .left) {
