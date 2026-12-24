@@ -6,6 +6,8 @@ const assert = require('node:assert/strict');
 const {
   parseMirrorBlacklistRows,
   parseMirrorProfileDetail,
+  parseMirrorConfirmDialog,
+  detectXiaohongshuPage,
   parseMirrorChatPage,
   parseMirrorChatSettings,
 } = require('../node/mirror.cjs');
@@ -303,4 +305,72 @@ test('stableRowKey deduplicates OCR emoji/apostrophe jitter (e.g. 魔镜 vs 魔�
   assert.equal(a.rows[0].displayName, '魔镜');
   assert.equal(b.rows[0].displayName, '魔镜');
   assert.equal(a.rows[0].rowKey, b.rows[0].rowKey);
+});
+
+test('detectXiaohongshuPage & createMirrorRunner auto-recover from Home -> Me -> Sidebar -> Settings -> Privacy -> Blacklist', async () => {
+  assert.equal(
+    detectXiaohongshuPage([line('首页', 0.08, 0.92, 0.1, 0.03), line('我', 0.85, 0.92, 0.08, 0.03)]).page,
+    'main_tab_other'
+  );
+  assert.equal(
+    detectXiaohongshuPage([line('创作者中心', 0.2, 0.2, 0.25, 0.03), line('设置', 0.55, 0.91, 0.1, 0.03)]).page,
+    'me_sidebar'
+  );
+  assert.equal(
+    detectXiaohongshuPage([line('设置', 0.45, 0.11, 0.1, 0.03), line('隐私设置', 0.2, 0.42, 0.2, 0.03)]).page,
+    'settings_page'
+  );
+  assert.equal(
+    detectXiaohongshuPage([line('隐私设置', 0.42, 0.11, 0.16, 0.03), line('黑名单', 0.2, 0.52, 0.15, 0.03)]).page,
+    'privacy_settings'
+  );
+
+  let screen = 'main_tab_other';
+  const visitedPages = [];
+  const mockClient = {
+    async focus() { return { ok: true }; },
+    async capture() {
+      visitedPages.push(screen);
+      if (screen === 'main_tab_other') {
+        return { ok: true, frameHash: 'h_home', lines: [line('首页', 0.08, 0.92, 0.1, 0.03), line('我', 0.85, 0.92, 0.08, 0.03)] };
+      }
+      if (screen === 'me_tab') {
+        return { ok: true, frameHash: 'h_me', lines: [line('编辑资料', 0.35, 0.4, 0.2, 0.03), line('首页', 0.08, 0.92, 0.1, 0.03), line('我', 0.85, 0.92, 0.08, 0.03)] };
+      }
+      if (screen === 'me_sidebar') {
+        return { ok: true, frameHash: 'h_side', lines: [line('创作者中心', 0.2, 0.2, 0.25, 0.03), line('设置', 0.55, 0.91, 0.1, 0.03)] };
+      }
+      if (screen === 'settings_page') {
+        return { ok: true, frameHash: 'h_set', lines: [line('设置', 0.45, 0.11, 0.1, 0.03), line('隐私设置', 0.2, 0.42, 0.2, 0.03)] };
+      }
+      if (screen === 'privacy_settings') {
+        return { ok: true, frameHash: 'h_priv', lines: [line('隐私设置', 0.42, 0.11, 0.16, 0.03), line('黑名单', 0.2, 0.52, 0.15, 0.03)] };
+      }
+      return { ok: true, frameHash: 'h_bl', lines: [line('黑名单', 0.44, 0.11, 0.12, 0.03), line('暂无黑名单', 0.35, 0.45, 0.3, 0.03)] };
+    },
+    async cropLast() { return { ok: true, screenshotDataUrl: 'data:image/jpeg;base64,QQ==' }; },
+    async waitChange() { return { ok: true, changed: true }; },
+    async click() {
+      if (screen === 'main_tab_other') screen = 'me_tab';
+      else if (screen === 'me_tab') screen = 'me_sidebar';
+      else if (screen === 'me_sidebar') screen = 'settings_page';
+      else if (screen === 'settings_page') screen = 'privacy_settings';
+      else if (screen === 'privacy_settings') screen = 'blacklist_list';
+      return { ok: true };
+    },
+    async pressBack() { return { ok: true }; },
+    async scroll() { return { ok: true }; },
+  };
+
+  const runner = createMirrorRunner(mockClient, { sleep: async () => {} });
+  const job = await runner.runBatchSync({ mode: 'scan', maxInspect: 5 });
+  assert.equal(job.status, 'completed');
+  assert.equal(job.stopReason, 'EMPTY_OR_END_OF_LIST');
+  assert.ok(visitedPages.includes('main_tab_other'));
+  assert.ok(visitedPages.includes('me_tab'));
+  assert.ok(visitedPages.includes('me_sidebar'));
+  assert.ok(visitedPages.includes('settings_page'));
+  assert.ok(visitedPages.includes('privacy_settings'));
+  assert.ok(visitedPages.includes('blacklist_list'));
+  assert.ok((job.auditFrames || []).filter((f) => f.stage === 'nav_recover').length >= 5);
 });

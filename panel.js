@@ -26,8 +26,10 @@
     profile_verified: '详情核验',
     tap_message: '点发私信',
     tap_chat_more: '点右上...',
-    unblock_before: '关闭开关前',
+    unblock_before: '解除拉黑前',
+    tap_confirm_dialog: '弹窗确认',
     unblock_after: '已删留痕',
+    nav_recover: '自动寻路',
     inspect: '手动探测',
   };
 
@@ -38,7 +40,9 @@
     tap_message: 'Tap Msg',
     tap_chat_more: 'Tap ...',
     unblock_before: 'Before Off',
+    tap_confirm_dialog: 'Confirm',
     unblock_after: 'Unblocked',
+    nav_recover: 'Auto Route',
     inspect: 'Inspect',
   };
 

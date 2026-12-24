@@ -308,10 +308,20 @@ function parseMirrorProfileDetail(lines, options = {}) {
   const msgLine = (lines || []).find((l) => /^(发私信|私信|发消息|Message)$/i.test(cleanOcrLabel(l.text)));
   const messageButton = msgLine ? { label: cleanOcrLabel(msgLine.text), relTap: { x: msgLine.relCx, y: msgLine.relCy } } : null;
 
+  const directUnblockLine = (lines || []).find((l) => /^(解除拉黑|取消拉黑|移出黑名单|Unblock)$/i.test(cleanOcrLabel(l.text)));
+  const directUnblockButton = directUnblockLine
+    ? { label: cleanOcrLabel(directUnblockLine.text), relTap: { x: directUnblockLine.relCx, y: directUnblockLine.relCy } }
+    : null;
+
+  const isStillBlocked =
+    Boolean(directUnblockButton) ||
+    (lines || []).some((l) => /你已经拉黑对方|已拉黑对方/.test(String(l.text || '')));
+
   const hasProfileCues =
     redIdFound ||
     nameDeactivated ||
     Boolean(messageButton) ||
+    Boolean(directUnblockButton) ||
     (lines || []).some((l) => /(关注|粉丝|获赞|收藏|TA还没有发布笔记|IP[：:])/.test(l.text));
 
   if (!hasProfileCues) return { pageType: 'loading', verdict: 'LOADING', signals: {} };
@@ -332,7 +342,8 @@ function parseMirrorProfileDetail(lines, options = {}) {
     reason = 'null_red_id_without_deactivated_name';
   }
 
-  const headerCropRel = [0.0, 0.08, 1.0, msgLine ? Math.min(0.65, msgLine.relBottom + 0.06) : 0.48];
+  const bottomBtn = msgLine || directUnblockLine;
+  const headerCropRel = [0.0, 0.08, 1.0, bottomBtn ? Math.min(0.65, bottomBtn.relBottom + 0.06) : 0.48];
 
   return {
     pageType: 'profile_detail',
@@ -340,8 +351,199 @@ function parseMirrorProfileDetail(lines, options = {}) {
     reason,
     signals: { nameDeactivated, matchedNameText, redIdFound, redIdNull, redIdValue, redIdRawText, hasRealRedId },
     messageButton,
+    directUnblockButton,
+    isStillBlocked,
     headerCropRel,
   };
+}
+
+function parseMirrorConfirmDialog(lines) {
+  const lower = (lines || []).filter((l) => l.relCy >= 0.42 && l.relCy <= 0.96);
+  const cancelLine = lower.find((l) => /^(取消|Cancel)$/i.test(cleanOcrLabel(l.text)));
+  if (!cancelLine) return { isDialog: false, confirmButton: null, cancelButton: null };
+  const confirmRe = /^(确定|确认|取消拉黑|解除拉黑|移除|确认解除|Confirm|Unblock)$/i;
+  // Prefer the confirm button on the exact same row as "取消" so we never hit a dimmed background button above the modal
+  const sameRowConfirm = lower.find(
+    (l) => l !== cancelLine && Math.abs(l.relCy - cancelLine.relCy) <= 0.055 && confirmRe.test(cleanOcrLabel(l.text))
+  );
+  const sheetConfirm = lower.find(
+    (l) =>
+      l !== cancelLine &&
+      l.relCy >= cancelLine.relCy - 0.14 &&
+      l.relCy <= cancelLine.relCy + 0.05 &&
+      confirmRe.test(cleanOcrLabel(l.text))
+  );
+  const confirmLine = sameRowConfirm || sheetConfirm || null;
+  if (!confirmLine) return { isDialog: false, confirmButton: null, cancelButton: { label: cleanOcrLabel(cancelLine.text), relTap: { x: cancelLine.relCx, y: cancelLine.relCy } } };
+  return {
+    isDialog: true,
+    confirmButton: {
+      label: cleanOcrLabel(confirmLine.text),
+      relTap: { x: confirmLine.relCx, y: confirmLine.relCy },
+    },
+    cancelButton: {
+      label: cleanOcrLabel(cancelLine.text),
+      relTap: { x: cancelLine.relCx, y: cancelLine.relCy },
+    },
+  };
+}
+
+/**
+ * Full Xiaohongshu page classifier for self-healing navigation back to:
+ * 首页 -> 我 -> 侧边栏(☰) -> 设置 -> 隐私设置 -> 黑名单
+ */
+function detectXiaohongshuPage(lines, options = {}) {
+  const all = lines || [];
+  const paused = detectMirrorPaused(all);
+  if (paused.paused) return { page: 'mirror_paused', paused };
+
+  const risk = detectMirrorRisk(all);
+  if (risk.triggered) return { page: 'risk_control', risk };
+
+  // 1. Already on Blacklist list
+  const listInfo = parseMirrorBlacklistRows(all, options);
+  if (listInfo.isBlacklistPage) {
+    return { page: 'blacklist_list', listInfo };
+  }
+
+  // Helper for cleaned exact / partial matches
+  const findLine = (re, minY = 0, maxY = 1) =>
+    all.find((l) => l.relCy >= minY && l.relCy <= maxY && re.test(cleanOcrLabel(l.text)));
+
+  // 2. Privacy settings page ("隐私设置" header or "黑名单" menu row below header)
+  const privacyHeader = findLine(/^(隐私设置|隐私|Privacy(\s+Settings)?)$/i, 0.06, 0.20);
+  const blacklistMenuRow = findLine(/^(黑名单|黑名单管理|已拉黑用户|Blacklist)$/i, 0.18, 0.90);
+  if (privacyHeader || blacklistMenuRow) {
+    if (blacklistMenuRow) {
+      return {
+        page: 'privacy_settings',
+        action: 'click',
+        label: '点击「隐私设置 → 黑名单」',
+        targetTap: { x: Math.max(0.25, Math.min(0.75, blacklistMenuRow.relCx)), y: blacklistMenuRow.relCy },
+      };
+    }
+    return {
+      page: 'privacy_settings_need_scroll',
+      action: 'scroll_down',
+      label: '隐私设置页向下滚动查找「黑名单」',
+    };
+  }
+
+  // 3. Settings page ("设置" header or "隐私设置" row)
+  const settingsHeader = findLine(/^(设置|Settings)$/i, 0.06, 0.20);
+  const privacyMenuRow = findLine(/^(隐私设置|隐私|Privacy(\s+Settings)?)$/i, 0.18, 0.90);
+  if (settingsHeader || privacyMenuRow) {
+    if (privacyMenuRow) {
+      return {
+        page: 'settings_page',
+        action: 'click',
+        label: '点击「设置 → 隐私设置」',
+        targetTap: { x: Math.max(0.25, Math.min(0.75, privacyMenuRow.relCx)), y: privacyMenuRow.relCy },
+      };
+    }
+    return {
+      page: 'settings_page_need_scroll',
+      action: 'scroll_down',
+      label: '设置页向下滚动查找「隐私设置」',
+    };
+  }
+
+  // 4. Left Sidebar drawer on "我" tab (shows "设置" near bottom + drawer items like 创作者中心/我的草稿/社区公约/帮助与客服)
+  const sidebarSettingsBtn = findLine(/^(设置|Settings)$/i, 0.76, 0.97);
+  const hasSidebarCues = all.some((l) =>
+    /(创作者中心|我的草稿|社区公约|帮助与客服|浏览记录|添加好友|我的订单|购物车|钱包|我的活动|小程序)/.test(String(l.text || ''))
+  );
+  if (sidebarSettingsBtn && hasSidebarCues) {
+    return {
+      page: 'me_sidebar',
+      action: 'click',
+      label: '点击侧边栏底部「设置」',
+      targetTap: { x: sidebarSettingsBtn.relCx, y: Math.max(0.84, sidebarSettingsBtn.relCy - 0.025) },
+    };
+  }
+
+  // 5. Stray modal confirm dialog (dismiss via 取消)
+  const dlg = parseMirrorConfirmDialog(all);
+  if (dlg.isDialog && dlg.cancelButton?.relTap) {
+    return {
+      page: 'confirm_dialog',
+      action: 'click',
+      label: '关闭弹窗（点击「取消」）',
+      targetTap: dlg.cancelButton.relTap,
+    };
+  }
+
+  // 6. Chat settings / Chat page / Other user's profile -> press back
+  const chatSettings = parseMirrorChatSettings(all);
+  if (chatSettings.isChatSettingsPage) {
+    return { page: 'chat_settings', action: 'back', label: '从「聊天设置」返回上一页' };
+  }
+  const chatPage = parseMirrorChatPage(all);
+  if (chatPage.isChatPage) {
+    return { page: 'chat_page', action: 'back', label: '从「私信页」返回上一页' };
+  }
+
+  // 7. Bottom main tab bar detection ("首页" / "市集" / "消息" / "我" near bottom y >= 0.86)
+  const meTabBtn = findLine(/^(我|Me)$/i, 0.86, 0.98);
+  const homeTabBtn = findLine(/^(首页|发现|Home)$/i, 0.86, 0.98);
+  const msgTabBtn = findLine(/^(消息|市集|购物|Messages?)$/i, 0.86, 0.98);
+  const hasBottomTabBar = Boolean(meTabBtn && (homeTabBtn || msgTabBtn));
+
+  // Distinguish own "我" profile vs other user's profile vs other main tabs
+  const hasOwnProfileCues = all.some((l) =>
+    /(编辑资料|点击这里，填写简介|瞬间|我的收藏|赞过|小红书号[：:])/.test(String(l.text || ''))
+  );
+  const hasOtherProfileButtons = all.some((l) =>
+    /^(解除拉黑|发私信|取消拉黑)$/.test(cleanOcrLabel(l.text))
+  );
+
+  if (hasBottomTabBar) {
+    if (hasOwnProfileCues && !hasOtherProfileButtons) {
+      return {
+        page: 'me_tab',
+        action: 'click',
+        label: '在「我」主页点击左上角菜单「☰」',
+        targetTap: { x: 0.085, y: 0.122 },
+      };
+    }
+    return {
+      page: 'main_tab_other',
+      action: 'click',
+      label: '点击底部导航「我」',
+      targetTap: { x: meTabBtn.relCx, y: meTabBtn.relCy },
+    };
+  }
+
+  // Also handle own profile if bottom tab bar OCR missed one label (e.g. "编辑资料" visible)
+  const editProfileBtn = findLine(/^编辑资料$/, 0.25, 0.65);
+  if (editProfileBtn && !hasOtherProfileButtons) {
+    return {
+      page: 'me_tab',
+      action: 'click',
+      label: '在「我」主页点击左上角菜单「☰」',
+      targetTap: { x: 0.085, y: 0.122 },
+    };
+  }
+
+  // 8. Other user's profile detail -> press back
+  const profile = parseMirrorProfileDetail(all, options);
+  if (profile.pageType === 'profile_detail') {
+    return { page: 'profile_detail', action: 'back', label: '从「用户详情页」返回黑名单' };
+  }
+
+  // 9. iOS Home Screen -> tap "小红书" app icon if visible
+  const xhsAppIcon = findLine(/^小红书$/, 0.10, 0.92);
+  if (xhsAppIcon) {
+    return {
+      page: 'ios_home',
+      action: 'click',
+      label: '从桌面点击「小红书」图标打开 App',
+      targetTap: { x: xhsAppIcon.relCx, y: Math.max(0.12, xhsAppIcon.relCy - 0.045) },
+    };
+  }
+
+  // 10. Generic subpage inside Xiaohongshu -> press back once
+  return { page: 'unknown_subpage', action: 'back', label: '未知子页，尝试点击左上角返回' };
 }
 
 function parseMirrorChatPage(lines) {
@@ -540,6 +742,8 @@ module.exports = {
   detectMirrorPaused,
   parseMirrorBlacklistRows,
   parseMirrorProfileDetail,
+  parseMirrorConfirmDialog,
+  detectXiaohongshuPage,
   parseMirrorChatPage,
   parseMirrorChatSettings,
 };

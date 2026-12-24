@@ -532,18 +532,19 @@ func doFocus(win: MirrorWin) -> [String: Any] {
     if let app = NSRunningApplication(processIdentifier: win.pid) {
         app.activate(options: [.activateIgnoringOtherApps])
     }
-    usleep(80_000)
+    usleep(180_000)
     // Click safe neutral bottom-right margin inside window (neither top bezel titlebar nor iOS scrollsToTop!)
     let safePt = CGPoint(x: win.x + win.w * 0.92, y: win.y + win.h * 0.94)
     if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: safePt, mouseButton: .left),
        let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: safePt, mouseButton: .left),
        let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: safePt, mouseButton: .left) {
         move.post(tap: .cghidEventTap)
-        usleep(35_000)
+        usleep(45_000)
         down.post(tap: .cghidEventTap)
-        usleep(40_000)
+        usleep(50_000)
         up.post(tap: .cghidEventTap)
     }
+    usleep(180_000)
     return ["ok": true, "window": winDict(win)]
 }
 
@@ -555,10 +556,18 @@ func doClick(win: MirrorWin, relX: Double, relY: Double) -> [String: Any] {
         return ["ok": false, "error": "CGEVENT_CREATE_FAILED", "message": "无法创建鼠标点击事件，请检查 macOS 辅助功能权限。"]
     }
     move.post(tap: .cghidEventTap)
-    usleep(40_000)
+    usleep(55_000)
     down.post(tap: .cghidEventTap)
-    usleep(45_000)
+    usleep(55_000)
     up.post(tap: .cghidEventTap)
+    // Immediately move pointer away from top hover zone so macOS iPhone Mirroring titlebar overlay won't drop down and block top rows
+    if relY < 0.28 {
+        usleep(35_000)
+        let parkPt = CGPoint(x: win.x + win.w * 0.50, y: win.y + win.h * 0.86)
+        if let park = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: parkPt, mouseButton: .left) {
+            park.post(tap: .cghidEventTap)
+        }
+    }
     return ["ok": true, "x": pt.x, "y": pt.y, "relX": relX, "relY": relY]
 }
 

@@ -5,6 +5,8 @@ const {
   detectMirrorPaused,
   parseMirrorBlacklistRows,
   parseMirrorProfileDetail,
+  parseMirrorConfirmDialog,
+  detectXiaohongshuPage,
   parseMirrorChatPage,
   parseMirrorChatSettings,
 } = require('./mirror.cjs');
@@ -187,25 +189,90 @@ function createMirrorRunner(mirrorClient, options = {}) {
     return { stopped: false, cap: lastCap, match: lastMatch, timedOut: true };
   }
 
-  async function returnToBlacklist(params, job, maxPresses = 6) {
-    for (let i = 0; i < maxPresses; i++) {
+  /**
+   * Self-healing Xiaohongshu page router:
+   * Automatically detects current page (profile/chat/privacy/settings/sidebar/me/home/desktop)
+   * and navigates safely back to「黑名单」, never blindly double-backing into Home.
+   */
+  async function navigateToBlacklist(params, job, maxSteps = 12) {
+    const captureScreenshots = params.captureScreenshots !== false;
+    let consecutiveBack = 0;
+
+    for (let step = 0; step < maxSteps; step++) {
       if (job && job.stopRequested) return { ok: false, stopped: true };
       const cap = await mirrorClient.capture();
       if (!cap.ok) throw new Error(cap.message || cap.error || '截屏失败');
       recordCaptureTiming(job, cap);
-      const paused = detectMirrorPaused(cap.lines || []);
-      if (paused.paused) return { ok: false, paused };
-      const risk = detectMirrorRisk(cap.lines || []);
-      if (risk.triggered) return { ok: false, risk };
-      const listInfo = parseMirrorBlacklistRows(cap.lines || [], params);
-      if (listInfo.isBlacklistPage) return { ok: true, listInfo, cap };
+
+      const route = detectXiaohongshuPage(cap.lines || [], params);
+      if (route.page === 'mirror_paused') {
+        if (route.paused?.resumeButton?.relTap && step === 0) {
+          pushLog(job, 'warn', `[导航容错] 检测到镜像暂停，尝试自动点击「${route.paused.resumeButton.label}」唤醒...`);
+          await mirrorClient.click(route.paused.resumeButton.relTap.x, route.paused.resumeButton.relTap.y);
+          await sleep(2000);
+          continue;
+        }
+        return { ok: false, paused: route.paused };
+      }
+      if (route.page === 'risk_control') {
+        return { ok: false, risk: route.risk };
+      }
+      if (route.page === 'blacklist_list') {
+        if (step > 0) {
+          pushLog(job, 'info', `[导航容错] 已自动回到「黑名单」列表页（共 ${step} 步）`);
+        }
+        return { ok: true, listInfo: route.listInfo, cap };
+      }
+
+      if (route.action === 'click' && route.targetTap) {
+        consecutiveBack = 0;
+        pushLog(job, 'info', `[导航容错] 当前在 ${route.page} → ${route.label}`);
+        if (captureScreenshots && job) {
+          const shot = await grabShot({
+            markerRel: [route.targetTap.x, route.targetTap.y],
+            maxWidth: 320,
+            quality: 0.62,
+          });
+          pushAuditFrame(job, {
+            stage: 'nav_recover',
+            label: `自动寻路：${route.label}`,
+            tapRel: route.targetTap,
+            imageDataUrl: shot,
+          });
+        }
+        await mirrorClient.click(route.targetTap.x, route.targetTap.y);
+        await waitTransition(cap.frameHash, 1600);
+        await sleep(260);
+        continue;
+      }
+
+      if (route.action === 'scroll_down') {
+        consecutiveBack = 0;
+        pushLog(job, 'info', `[导航容错] ${route.label}`);
+        await mirrorClient.scroll(-28, 10);
+        await waitTransition(cap.frameHash, 900);
+        await sleep(220);
+        continue;
+      }
+
+      // action === 'back'
+      consecutiveBack++;
+      if (consecutiveBack > 1) {
+        pushLog(job, 'info', `[导航容错] ${route.label}（第 ${consecutiveBack} 次返回）`);
+      }
       await mirrorClient.pressBack();
-      await waitTransition(cap.frameHash, 1400);
+      await waitTransition(cap.frameHash, 1500);
+      await sleep(300);
     }
+
     const finalCap = await mirrorClient.capture();
     const listInfo = parseMirrorBlacklistRows(finalCap.lines || [], params);
     if (listInfo.isBlacklistPage) return { ok: true, listInfo, cap: finalCap };
     return { ok: false, reason: 'FAILED_TO_RETURN_TO_BLACKLIST' };
+  }
+
+  async function returnToBlacklist(params, job, maxSteps = 10) {
+    return navigateToBlacklist(params, job, maxSteps);
   }
 
   async function unblockViaImSwitch(profile, params, job, targetRow, proofShots) {
@@ -359,6 +426,88 @@ function createMirrorRunner(mirrorClient, options = {}) {
     };
   }
 
+  async function unblockViaDirectButton(profile, params, job, targetRow, proofShots) {
+    if (!profile?.directUnblockButton?.relTap) {
+      return { ok: false, reason: 'DIRECT_UNBLOCK_NOT_FOUND' };
+    }
+    const captureScreenshots = params.captureScreenshots !== false;
+    const btnTap = profile.directUnblockButton.relTap;
+
+    if (captureScreenshots) {
+      const img = await grabShot({ markerRel: [btnTap.x, btnTap.y], maxWidth: 320, quality: 0.65 });
+      pushAuditFrame(job, {
+        stage: 'unblock_before',
+        label: `点击主页「${profile.directUnblockButton.label}」(${targetRow.displayName})`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        tapRel: btnTap,
+        imageDataUrl: img,
+      }, proofShots);
+    }
+
+    pushLog(job, 'info', `点击主页「${profile.directUnblockButton.label}」按钮 (${targetRow.displayName})`);
+    const preHash = (await mirrorClient.cropLast?.({ maxWidth: 64 }))?.frameHash || '';
+    await mirrorClient.click(btnTap.x, btnTap.y);
+    await waitTransition(preHash, 1400);
+    await sleep(320);
+
+    let postCap = await mirrorClient.capture({ includeShot: captureScreenshots, maxWidth: 320, quality: 0.65 });
+    recordCaptureTiming(job, postCap);
+
+    // Handle optional confirmation dialog ("取消" / "确定" / "解除拉黑")
+    const dlg = parseMirrorConfirmDialog(postCap.lines || []);
+    if (dlg.isDialog && dlg.confirmButton?.relTap) {
+      const cTap = dlg.confirmButton.relTap;
+      if (captureScreenshots) {
+        const dlgImg = await grabShot({ markerRel: [cTap.x, cTap.y], maxWidth: 320, quality: 0.65 });
+        pushAuditFrame(job, {
+          stage: 'tap_confirm_dialog',
+          label: `二次弹窗点击「${dlg.confirmButton.label}」(${targetRow.displayName})`,
+          rowKey: targetRow.rowKey,
+          displayName: targetRow.displayName,
+          tapRel: cTap,
+          imageDataUrl: dlgImg,
+        }, proofShots);
+      }
+      pushLog(job, 'info', `二次确认弹窗点击「${dlg.confirmButton.label}」`);
+      await mirrorClient.click(cTap.x, cTap.y);
+      await waitTransition(postCap.frameHash, 1400);
+      await sleep(360);
+      postCap = await mirrorClient.capture({ includeShot: captureScreenshots, maxWidth: 320, quality: 0.65 });
+      recordCaptureTiming(job, postCap);
+    }
+
+    const postProfile = parseMirrorProfileDetail(postCap.lines || [], params);
+    const toastUnblocked = (postCap.lines || []).some((l) => /已解除拉黑|已移出黑名单|已取消拉黑/.test(String(l.text || '')));
+    const verifiedOff = Boolean(toastUnblocked || (postProfile.pageType === 'profile_detail' && !postProfile.directUnblockButton && !postProfile.isStillBlocked));
+
+    if (captureScreenshots && postCap?.screenshotDataUrl) {
+      pushAuditFrame(job, {
+        stage: 'unblock_after',
+        label: `已解除拉黑留痕 (${verifiedOff ? '已核验解除' : '已点击待复核'}) · ${targetRow.displayName}`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        imageDataUrl: postCap.screenshotDataUrl,
+      }, proofShots);
+    }
+
+    const backRes = await returnToBlacklist(params, job, 6);
+    if (!backRes.ok) return backRes;
+
+    return {
+      ok: true,
+      method: 'iphone_mirror_direct_button',
+      verifiedOff,
+    };
+  }
+
+  async function unblockTargetUser(profile, params, job, targetRow, proofShots) {
+    if (profile?.directUnblockButton?.relTap) {
+      return unblockViaDirectButton(profile, params, job, targetRow, proofShots);
+    }
+    return unblockViaImSwitch(profile, params, job, targetRow, proofShots);
+  }
+
   async function runJobLoop(job, params) {
     const mode = params.mode || 'scan';
     const scanScope = params.scanScope || 'fast_named';
@@ -369,6 +518,7 @@ function createMirrorRunner(mirrorClient, options = {}) {
     const minDelayMs = Math.max(500, Number(params.minDelayMs || 1500));
     const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs || 3000));
     const skipCachedActive = params.skipCachedActive !== false;
+    const allowUnblockActive = Boolean(params.allowUnblockActive);
 
     const selectedKeys = new Set(Array.isArray(params.selectedRowKeys) ? params.selectedRowKeys : []);
     const selectedNames = new Set(Array.isArray(params.selectedDisplayNames) ? params.selectedDisplayNames : []);
@@ -377,7 +527,7 @@ function createMirrorRunner(mirrorClient, options = {}) {
 
     let scrollCount = 0;
     let consecutiveNoProgress = 0;
-    let lastSig = '';
+    const seenPageSigs = new Set();
     let lastLoggedPageSig = '';
     let orderCounter = 0;
 
@@ -385,7 +535,9 @@ function createMirrorRunner(mirrorClient, options = {}) {
       job,
       'info',
       mode === 'delete_selected'
-        ? `[iPhone 镜像 · 高速留痕] 开始解除勾选的 ${selectedKeys.size} 个已注销账号拉黑（请勿移动鼠标）`
+        ? `[iPhone 镜像 · 高速留痕] 开始解除勾选的 ${selectedKeys.size} 个账号拉黑（请勿移动鼠标）`
+        : mode === 'clean'
+        ? `[iPhone 镜像 · 高速留痕] 开始边查边清（范围：${scanScope === 'fast_named' ? '极速精准' : '全量核验'}，单批上限 ${batchRemoveLimit} 人）`
         : `[iPhone 镜像 · 高速留痕] 开始只读扫描生成报告（范围：${scanScope === 'fast_named' ? '极速精准' : '全量核验'}，实时同步画面到控制台）`
     );
 
@@ -447,12 +599,20 @@ function createMirrorRunner(mirrorClient, options = {}) {
           break;
         }
 
-        const listInfo = parseMirrorBlacklistRows(cap.lines || [], params);
+        let listInfo = parseMirrorBlacklistRows(cap.lines || [], params);
         if (!listInfo.isBlacklistPage) {
-          job.status = 'stopped';
-          job.stopReason = 'NOT_ON_BLACKLIST_PAGE';
-          pushLog(job, 'warn', 'iPhone 镜像当前不在「黑名单」列表页，请先进入小红书 设置 → 隐私设置 → 黑名单');
-          break;
+          pushLog(job, 'warn', '当前不在「黑名单」列表页，启动自动导航寻路（我 → 菜单 → 设置 → 隐私设置 → 黑名单）...');
+          const navRes = await navigateToBlacklist(params, job, 12);
+          if (navRes.stopped) { job.status = 'stopped'; job.stopReason = 'USER_STOPPED'; break; }
+          if (navRes.paused) { job.status = 'stopped'; job.stopReason = 'MIRROR_PAUSED'; break; }
+          if (navRes.risk) { job.status = 'stopped'; job.stopReason = 'RISK_CONTROL_DETECTED'; break; }
+          if (!navRes.ok) {
+            job.status = 'stopped';
+            job.stopReason = 'NOT_ON_BLACKLIST_PAGE';
+            pushLog(job, 'error', '自动寻路未能回到「黑名单」列表页，请手动打开小红书 设置 → 隐私设置 → 黑名单');
+            break;
+          }
+          continue;
         }
         if (listInfo.isEmptyList || listInfo.rows.length === 0) {
           job.status = 'completed';
@@ -516,9 +676,9 @@ function createMirrorRunner(mirrorClient, options = {}) {
 
         if (!nextRow) {
           const sig = curPageSig;
-          if (sig && sig === lastSig) consecutiveNoProgress++;
+          if (sig && seenPageSigs.has(sig)) consecutiveNoProgress++;
           else consecutiveNoProgress = 0;
-          lastSig = sig;
+          if (sig) seenPageSigs.add(sig);
 
           if (consecutiveNoProgress >= 2 || scrollCount >= maxScrolls) {
             job.status = 'completed';
@@ -558,19 +718,34 @@ function createMirrorRunner(mirrorClient, options = {}) {
           }, proofShots);
         }
 
-        // Tap row to enter profile detail
+        // Tap row to enter profile detail (with 1-time safe retry if focus dropped the click)
         await mirrorClient.click(nextRow.relTap.x, nextRow.relTap.y);
-        await waitTransition(cap.frameHash, 1500);
+        await waitTransition(cap.frameHash, 1300);
 
-        const loaded = await waitForPage(
+        let loaded = await waitForPage(
           (lines) => {
             const prof = parseMirrorProfileDetail(lines, params);
             return { ready: prof.pageType === 'profile_detail', profile: prof };
           },
           params,
           job,
-          Number(params.profileTimeoutMs || 3000)
+          1200
         );
+
+        if (!loaded.stopped && !loaded.paused && !loaded.risk && loaded.match?.profile?.verdict === 'STILL_ON_LIST') {
+          // Focus transition or hover bar occasionally eats a top-row click; retry once in row center
+          await mirrorClient.click(0.45, nextRow.relTap.y);
+          await waitTransition(loaded.cap?.frameHash || cap.frameHash, 1300);
+          loaded = await waitForPage(
+            (lines) => {
+              const prof = parseMirrorProfileDetail(lines, params);
+              return { ready: prof.pageType === 'profile_detail', profile: prof };
+            },
+            params,
+            job,
+            Number(params.profileTimeoutMs || 2600)
+          );
+        }
 
         if (loaded.stopped) { job.status = 'stopped'; job.stopReason = 'USER_STOPPED'; break; }
         if (loaded.paused) {
@@ -646,7 +821,7 @@ function createMirrorRunner(mirrorClient, options = {}) {
           };
 
           if (mode === 'clean' || mode === 'delete_selected') {
-            const res = await unblockViaImSwitch(profile, params, job, nextRow, proofShots);
+            const res = await unblockTargetUser(profile, params, job, nextRow, proofShots);
             if (!res.ok) {
               if (res.paused) {
                 job.status = 'stopped';
@@ -704,9 +879,7 @@ function createMirrorRunner(mirrorClient, options = {}) {
         }
 
         job.stats.active++;
-        seenActiveKeys.add(nextRow.rowKey);
-        job.newActiveKeys.push(nextRow.rowKey);
-        job.items.push({
+        const activeRecord = {
           orderIndex: orderCounter++,
           rowKey: nextRow.rowKey,
           displayName: nextRow.displayName,
@@ -718,7 +891,32 @@ function createMirrorRunner(mirrorClient, options = {}) {
           profileScreenshot: profileShot,
           proofShots,
           actionTaken: 'kept',
-        });
+        };
+        if (allowUnblockActive && (mode === 'clean' || mode === 'delete_selected')) {
+          const res = await unblockTargetUser(profile, params, job, nextRow, proofShots);
+          if (!res.ok) {
+            if (res.paused) { job.status = 'stopped'; job.stopReason = 'MIRROR_PAUSED'; break; }
+            if (res.risk) { job.status = 'stopped'; job.stopReason = 'RISK_CONTROL_DETECTED'; break; }
+            activeRecord.actionTaken = 'unblock_failed';
+            activeRecord.error = res.message || res.reason;
+            job.stats.errors++;
+            job.items.push(activeRecord);
+            pushLog(job, 'warn', `解除拉黑失败「${nextRow.displayName}」：${activeRecord.error}`);
+            await returnToBlacklist(params, job, 6);
+            continue;
+          }
+          activeRecord.actionTaken = 'unblocked';
+          activeRecord.unblockMethod = res.method;
+          activeRecord.verifiedOff = res.verifiedOff;
+          job.stats.unblocked++;
+          job.items.push(activeRecord);
+          pushLog(job, 'success', `已解除拉黑并留痕「${nextRow.displayName}」（方法：${res.method}，已保存 ${proofShots.length} 张全过程截图）`);
+          await sleep(randomBetween(minDelayMs, maxDelayMs, rng));
+          continue;
+        }
+        seenActiveKeys.add(nextRow.rowKey);
+        job.newActiveKeys.push(nextRow.rowKey);
+        job.items.push(activeRecord);
         await returnToBlacklist(params, job, 4);
         await sleep(randomBetween(160, 280, rng));
       }
