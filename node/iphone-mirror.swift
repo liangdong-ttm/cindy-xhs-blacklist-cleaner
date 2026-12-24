@@ -3,6 +3,11 @@ import CoreGraphics
 import AppKit
 import ApplicationServices
 import Vision
+import ScreenCaptureKit
+
+// Required by ScreenCaptureKit / CoreGraphics in CLI binaries
+let _ = NSApplication.shared
+let _ = CGMainDisplayID()
 
 struct MirrorWin {
     let wid: Int
@@ -19,9 +24,15 @@ func emitJson(_ obj: Any) {
     if let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
        let str = String(data: data, encoding: .utf8) {
         print(str)
+        fflush(stdout)
     } else {
         print("{\"ok\":false,\"error\":\"JSON_SERIALIZE_FAILED\"}")
+        fflush(stdout)
     }
+}
+
+func nowMs() -> Double {
+    return Date().timeIntervalSince1970 * 1000.0
 }
 
 func findMirrorWindow() -> MirrorWin? {
@@ -76,86 +87,205 @@ func winDict(_ w: MirrorWin) -> [String: Any] {
     ]
 }
 
-func upscaleIfSmall(_ cgImg: CGImage) -> CGImage {
-    if cgImg.width >= 640 { return cgImg }
-    let nw = cgImg.width * 2
-    let nh = cgImg.height * 2
+// Cached ScreenCaptureKit filter & last captured CGImage for zero-overhead sub-crops and fast polling
+final class DaemonState {
+    var cachedWid: Int = 0
+    var cachedFilterBox: Any? = nil
+    var lastImage: CGImage? = nil
+    var lastWindow: MirrorWin? = nil
+    var lastHash: String = ""
+}
+
+let state = DaemonState()
+
+func captureViaScreencaptureCLI(win: MirrorWin) -> CGImage? {
+    let tmp = "/tmp/xhs_mirror_\(getpid())_\(Int(Date().timeIntervalSince1970 * 1000)).png"
+    defer { try? FileManager.default.removeItem(atPath: tmp) }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    proc.arguments = ["-x", "-o", "-l", String(win.wid), tmp]
+    do {
+        try proc.run()
+        proc.waitUntilExit()
+        if proc.terminationStatus != 0 { return nil }
+    } catch { return nil }
+
+    guard let nsImg = NSImage(contentsOfFile: tmp),
+          let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        return nil
+    }
+    if cg.width >= 600 { return cg }
+    let nw = cg.width * 2
+    let nh = cg.height * 2
     guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
           let ctx = CGContext(
             data: nil, width: nw, height: nh,
             bitsPerComponent: 8, bytesPerRow: nw * 4,
             space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-          ) else { return cgImg }
+          ) else { return cg }
     ctx.interpolationQuality = .high
-    ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: nw, height: nh))
-    return ctx.makeImage() ?? cgImg
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: nw, height: nh))
+    return ctx.makeImage() ?? cg
 }
 
-func encodeJpegDataUrl(_ cgImg: CGImage, cropRel: [Double]?, maxWidth: Int = 460) -> String? {
-    var target = cgImg
-    if let crop = cropRel, crop.count == 4 {
-        let w = Double(cgImg.width)
-        let h = Double(cgImg.height)
-        let l = max(0.0, min(w, crop[0] * w))
-        let t = max(0.0, min(h, crop[1] * h))
-        let r = max(l + 1, min(w, crop[2] * w))
-        let b = max(t + 1, min(h, crop[3] * h))
-        if let cropped = cgImg.cropping(to: CGRect(x: l, y: t, width: r - l, height: b - t)) {
-            target = cropped
+@available(macOS 14.0, *)
+func captureViaSCK(win: MirrorWin, scale: Double) -> CGImage? {
+    let sem = DispatchSemaphore(value: 0)
+    var resultImg: CGImage? = nil
+
+    Task {
+        do {
+            var filter: SCContentFilter? = (state.cachedWid == win.wid) ? (state.cachedFilterBox as? SCContentFilter) : nil
+            if filter == nil {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                if let scWin = content.windows.first(where: { Int($0.windowID) == win.wid }) {
+                    filter = SCContentFilter(desktopIndependentWindow: scWin)
+                    state.cachedWid = win.wid
+                    state.cachedFilterBox = filter
+                }
+            }
+            if let f = filter {
+                let cfg = SCStreamConfiguration()
+                let s = max(1.0, min(2.0, scale))
+                cfg.width = max(320, Int((win.w * s).rounded()))
+                cfg.height = max(640, Int((win.h * s).rounded()))
+                cfg.scalesToFit = true
+                cfg.showsCursor = false
+                resultImg = try await SCScreenshotManager.captureImage(contentFilter: f, configuration: cfg)
+            }
+        } catch {
+            // Invalidate cached filter on error so next call re-discovers
+            state.cachedWid = 0
+            state.cachedFilterBox = nil
         }
+        sem.signal()
     }
-    var outImg = target
-    if target.width > maxWidth {
-        let scale = Double(maxWidth) / Double(target.width)
-        let nw = maxWidth
-        let nh = max(1, Int(Double(target.height) * scale))
-        if let cs = CGColorSpace(name: CGColorSpace.sRGB),
-           let ctx = CGContext(
-            data: nil, width: nw, height: nh,
-            bitsPerComponent: 8, bytesPerRow: nw * 4,
-            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-           ) {
-            ctx.interpolationQuality = .high
-            ctx.draw(target, in: CGRect(x: 0, y: 0, width: nw, height: nh))
-            if let resized = ctx.makeImage() { outImg = resized }
-        }
-    }
-    let rep = NSBitmapImageRep(cgImage: outImg)
-    guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78]) else { return nil }
-    return "data:image/jpeg;base64," + jpeg.base64EncodedString()
+    _ = sem.wait(timeout: .now() + 4.0)
+    return resultImg
 }
 
-func sampleRegionColor(_ cgImg: CGImage, relRect: [Double]) -> [String: Any] {
-    let w = Double(cgImg.width)
-    let h = Double(cgImg.height)
-    let l = max(0, min(cgImg.width - 1, Int(relRect[0] * w)))
-    let t = max(0, min(cgImg.height - 1, Int(relRect[1] * h)))
-    let r = max(l + 1, min(cgImg.width, Int(relRect[2] * w)))
-    let b = max(t + 1, min(cgImg.height, Int(relRect[3] * h)))
-    let cw = r - l
-    let ch = b - t
-    guard let cropped = cgImg.cropping(to: CGRect(x: l, y: t, width: cw, height: ch)),
-          let cs = CGColorSpace(name: CGColorSpace.sRGB),
+func captureWindowImage(win: MirrorWin, scale: Double = 2.0) -> (CGImage?, String) {
+    if #available(macOS 14.0, *) {
+        if let img = captureViaSCK(win: win, scale: scale) {
+            return (img, "sck")
+        }
+    }
+    if let img = captureViaScreencaptureCLI(win: win) {
+        return (img, "screencapture")
+    }
+    return (nil, "none")
+}
+
+// Fast 16x32 quantized luma hash (ignores top status bar clock & bottom home indicator)
+func computeFrameHash(_ cgImg: CGImage) -> String {
+    let gw = 16
+    let gh = 32
+    var bytes = [UInt8](repeating: 0, count: gw * gh)
+    guard let cs = CGColorSpace(name: CGColorSpace.linearGray),
           let ctx = CGContext(
-            data: nil, width: cw, height: ch,
+            data: &bytes, width: gw, height: gh,
+            bitsPerComponent: 8, bytesPerRow: gw,
+            space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue
+          ) else { return "" }
+    ctx.interpolationQuality = .low
+    ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: gw, height: gh))
+    // Rows 4..<30 skip iOS clock/battery bar & home indicator
+    var hex = ""
+    hex.reserveCapacity(26 * gw)
+    let digits: [Character] = Array("0123456789abcdef")
+    for r in 4..<30 {
+        for c in 0..<gw {
+            let bucket = Int(bytes[r * gw + c] >> 4)
+            hex.append(digits[bucket])
+        }
+    }
+    return hex
+}
+
+func hashDiffRatio(_ a: String, _ b: String) -> Double {
+    if a.isEmpty || b.isEmpty || a.count != b.count { return 1.0 }
+    let arrA = Array(a.utf8)
+    let arrB = Array(b.utf8)
+    var diff = 0
+    for i in 0..<arrA.count {
+        let da = Int(arrA[i])
+        let db = Int(arrB[i])
+        if abs(da - db) > 1 { diff += 1 }
+    }
+    return Double(diff) / Double(arrA.count)
+}
+
+func runOcr(_ cgImg: CGImage, languageCorrection: Bool = false) -> [[String: Any]] {
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.recognitionLanguages = ["zh-Hans", "en-US"]
+    req.usesLanguageCorrection = languageCorrection
+    let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+    try? handler.perform([req])
+    let obs = req.results ?? []
+    var lines: [[String: Any]] = []
+    for o in obs {
+        guard let cand = o.topCandidates(1).first else { continue }
+        let bb = o.boundingBox // Vision: bottom-left origin, normalized [0,1]
+        let relLeft = Double(bb.origin.x)
+        let relTop = Double(1.0 - bb.origin.y - bb.size.height)
+        let relRight = Double(bb.origin.x + bb.size.width)
+        let relBottom = Double(1.0 - bb.origin.y)
+        lines.append([
+            "text": cand.string,
+            "confidence": Double(cand.confidence),
+            "relLeft": relLeft,
+            "relTop": relTop,
+            "relRight": relRight,
+            "relBottom": relBottom,
+            "relCx": (relLeft + relRight) / 2.0,
+            "relCy": (relTop + relBottom) / 2.0,
+        ])
+    }
+    lines.sort { a, b in
+        let ya = (a["relTop"] as? Double) ?? 0
+        let yb = (b["relTop"] as? Double) ?? 0
+        if abs(ya - yb) < 0.014 {
+            return ((a["relLeft"] as? Double) ?? 0) < ((b["relLeft"] as? Double) ?? 0)
+        }
+        return ya < yb
+    }
+    return lines
+}
+
+// Sample red-switch pixel ratio in a normalized rect [x1, y1, x2, y2]
+func sampleRedSwitch(_ cgImg: CGImage, relRect: [Double]) -> [String: Any] {
+    let iw = Double(cgImg.width)
+    let ih = Double(cgImg.height)
+    let rx1 = max(0, min(iw - 1, floor(relRect[0] * iw)))
+    let ry1 = max(0, min(ih - 1, floor(relRect[1] * ih)))
+    let rx2 = max(rx1 + 1, min(iw, ceil(relRect[2] * iw)))
+    let ry2 = max(ry1 + 1, min(ih, ceil(relRect[3] * ih)))
+    let rect = CGRect(x: rx1, y: ry1, width: rx2 - rx1, height: ry2 - ry1)
+    guard let cropped = cgImg.cropping(to: rect) else {
+        return ["ok": false, "reason": "CROP_FAILED"]
+    }
+    let cw = cropped.width
+    let ch = cropped.height
+    var data = [UInt8](repeating: 0, count: cw * ch * 4)
+    guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(
+            data: &data, width: cw, height: ch,
             bitsPerComponent: 8, bytesPerRow: cw * 4,
             space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
           ) else {
-        return ["ok": false]
+        return ["ok": false, "reason": "CTX_FAILED"]
     }
     ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: cw, height: ch))
-    guard let ptr = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return ["ok": false] }
-
     let total = cw * ch
     var redPixels = 0
-    var sumR = 0.0, sumG = 0.0, sumB = 0.0
+    var sumR = 0, sumG = 0, sumB = 0
     for i in 0..<total {
-        let rr = Double(ptr[i * 4])
-        let gg = Double(ptr[i * 4 + 1])
-        let bb = Double(ptr[i * 4 + 2])
-        sumR += rr; sumG += gg; sumB += bb
-        // Xiaohongshu active red toggle switch: high R, noticeably lower G & B
-        if rr > 175 && (rr - gg) > 65 && (rr - bb) > 55 {
+        let r = Int(data[i * 4])
+        let g = Int(data[i * 4 + 1])
+        let b = Int(data[i * 4 + 2])
+        sumR += r; sumG += g; sumB += b
+        if r > 175 && (r - g) > 65 && (r - b) > 55 {
             redPixels += 1
         }
     }
@@ -164,142 +294,114 @@ func sampleRegionColor(_ cgImg: CGImage, relRect: [Double]) -> [String: Any] {
         "ok": true,
         "redRatio": ratio,
         "isRedOn": ratio > 0.08,
-        "meanR": total > 0 ? sumR / Double(total) : 0,
-        "meanG": total > 0 ? sumG / Double(total) : 0,
-        "meanB": total > 0 ? sumB / Double(total) : 0,
+        "avgRgb": [total > 0 ? sumR / total : 0, total > 0 ? sumG / total : 0, total > 0 ? sumB / total : 0],
     ]
 }
 
-func doCapture(win: MirrorWin, includeShot: Bool, cropRel: [Double]?, sampleRel: [Double]?, maxWidth: Int) {
-    let tmpPath = NSTemporaryDirectory() + "xhs_mirror_\(UUID().uuidString).png"
-    defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+// Crop, resize, optionally draw a crisp red click-target crosshair marker, and encode JPEG data URL
+func encodeJpegDataUrl(
+    _ cgImg: CGImage,
+    cropRel: [Double]?,
+    markerRel: [Double]?,
+    maxWidth: Int,
+    quality: Double = 0.68
+) -> String? {
+    let iw = Double(cgImg.width)
+    let ih = Double(cgImg.height)
 
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    p.arguments = ["-x", "-o", "-l", String(win.wid), tmpPath]
-    do {
-        try p.run()
-        p.waitUntilExit()
-    } catch {
-        emitJson(["ok": false, "error": "SCREENCAPTURE_FAILED", "message": error.localizedDescription])
-        return
-    }
+    var target = cgImg
+    var originRelX = 0.0
+    var originRelY = 0.0
+    var spanRelW = 1.0
+    var spanRelH = 1.0
 
-    guard p.terminationStatus == 0,
-          let nsImg = NSImage(contentsOfFile: tmpPath),
-          let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-        emitJson(["ok": false, "error": "CAPTURE_IMAGE_FAILED", "message": "无法截取 iPhone 镜像窗口，请检查系统「屏幕录制」权限。"])
-        return
-    }
-
-    let ocrImg = upscaleIfSmall(cgImg)
-    let req = VNRecognizeTextRequest()
-    req.recognitionLevel = .accurate
-    req.recognitionLanguages = ["zh-Hans", "en-US"]
-    req.usesLanguageCorrection = false
-    let handler = VNImageRequestHandler(cgImage: ocrImg, options: [:])
-    try? handler.perform([req])
-
-    var lines: [[String: Any]] = []
-    for o in req.results ?? [] {
-        guard let top = o.topCandidates(1).first else { continue }
-        let bb = o.boundingBox
-        let relLeft = Double(bb.origin.x)
-        let relRight = Double(bb.origin.x + bb.size.width)
-        let relTop = Double(1.0 - (bb.origin.y + bb.size.height))
-        let relBottom = Double(1.0 - bb.origin.y)
-        let relCx = (relLeft + relRight) / 2.0
-        let relCy = (relTop + relBottom) / 2.0
-        lines.append([
-            "text": top.string.trimmingCharacters(in: .whitespacesAndNewlines),
-            "confidence": Double(top.confidence),
-            "relLeft": relLeft,
-            "relTop": relTop,
-            "relRight": relRight,
-            "relBottom": relBottom,
-            "relCx": relCx,
-            "relCy": relCy,
-            "cx": win.x + relCx * win.w,
-            "cy": win.y + relCy * win.h,
-        ])
-    }
-    lines.sort { (($0["relCy"] as? Double) ?? 0) < (($1["relCy"] as? Double) ?? 0) }
-
-    var out: [String: Any] = [
-        "ok": true,
-        "window": winDict(win),
-        "imageWidth": cgImg.width,
-        "imageHeight": cgImg.height,
-        "lines": lines,
-    ]
-    if includeShot {
-        out["screenshotDataUrl"] = encodeJpegDataUrl(cgImg, cropRel: cropRel, maxWidth: maxWidth) ?? NSNull()
-    }
-    if let sRel = sampleRel, sRel.count == 4 {
-        out["colorSample"] = sampleRegionColor(cgImg, relRect: sRel)
-    }
-    emitJson(out)
-}
-
-func doClick(win: MirrorWin, relX: Double, relY: Double) {
-    if !AXIsProcessTrusted() {
-        emitJson(["ok": false, "error": "ACCESSIBILITY_DENIED", "message": "缺少 macOS「辅助功能」权限，无法向 iPhone 镜像发送点击。请在 系统设置 → 隐私与安全性 → 辅助功能 中允许 Cindy。"])
-        return
-    }
-    let pt = CGPoint(x: win.x + relX * win.w, y: win.y + relY * win.h)
-    let src = CGEventSource(stateID: .hidSystemState)
-    CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-    usleep(85_000)
-    CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-    usleep(55_000)
-    CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-    emitJson(["ok": true, "x": pt.x, "y": pt.y])
-}
-
-func doFocus(win: MirrorWin) {
-    if let app = NSRunningApplication(processIdentifier: win.pid) {
-        app.activate()
-    }
-    // Gentle click on safe header center so iPhone Mirroring owns scroll focus
-    doClick(win: win, relX: 0.5, relY: 0.122)
-}
-
-func doScroll(win: MirrorWin, deltaPerStep: Int32, steps: Int) {
-    if !AXIsProcessTrusted() {
-        emitJson(["ok": false, "error": "ACCESSIBILITY_DENIED", "message": "缺少 macOS「辅助功能」权限，无法滚动 iPhone 镜像。"])
-        return
-    }
-    let src = CGEventSource(stateID: .hidSystemState)
-    let center = CGPoint(x: win.x + win.w * 0.5, y: win.y + win.h * 0.55)
-    CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: center, mouseButton: .left)?.post(tap: .cghidEventTap)
-    usleep(90_000)
-    let totalSteps = max(2, min(40, steps))
-    for i in 0..<totalSteps {
-        if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 1, wheel1: deltaPerStep, wheel2: 0, wheel3: 0) {
-            ev.location = center
-            ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-            let phase: Int64 = (i == 0) ? 1 : ((i == totalSteps - 1) ? 4 : 2)
-            ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
-            ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(deltaPerStep))
-            ev.post(tap: .cghidEventTap)
+    if let cr = cropRel, cr.count == 4 {
+        let x1 = max(0, min(iw - 1, floor(cr[0] * iw)))
+        let y1 = max(0, min(ih - 1, floor(cr[1] * ih)))
+        let x2 = max(x1 + 2, min(iw, ceil(cr[2] * iw)))
+        let y2 = max(y1 + 2, min(ih, ceil(cr[3] * ih)))
+        if let c = cgImg.cropping(to: CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1)) {
+            target = c
+            originRelX = x1 / iw
+            originRelY = y1 / ih
+            spanRelW = (x2 - x1) / iw
+            spanRelH = (y2 - y1) / ih
         }
-        usleep(20_000)
     }
-    emitJson(["ok": true, "steps": totalSteps, "deltaPerStep": deltaPerStep])
+
+    var outW = target.width
+    var outH = target.height
+    if maxWidth > 0 && outW > maxWidth {
+        let scale = Double(maxWidth) / Double(outW)
+        outW = maxWidth
+        outH = max(1, Int((Double(outH) * scale).rounded()))
+    }
+
+    guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(
+            data: nil, width: outW, height: outH,
+            bitsPerComponent: 8, bytesPerRow: outW * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+          ) else { return nil }
+    ctx.interpolationQuality = .high
+    ctx.draw(target, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+
+    // Draw crisp click-target marker if provided (markerRel is full-screen normalized [rx, ry])
+    if let mr = markerRel, mr.count == 2, spanRelW > 0, spanRelH > 0 {
+        let localX = (mr[0] - originRelX) / spanRelW
+        let localY = (mr[1] - originRelY) / spanRelH
+        if localX >= -0.05 && localX <= 1.05 && localY >= -0.05 && localY <= 1.05 {
+            let px = localX * Double(outW)
+            // CGContext origin is bottom-left; relY is top-down
+            let py = (1.0 - localY) * Double(outH)
+            let radius = max(11.0, min(20.0, Double(outW) * 0.045))
+
+            // Semi-transparent red fill halo
+            ctx.setFillColor(CGColor(red: 0.94, green: 0.16, blue: 0.28, alpha: 0.24))
+            ctx.fillEllipse(in: CGRect(x: px - radius, y: py - radius, width: radius * 2, height: radius * 2))
+
+            // White outer ring for contrast on dark/red backgrounds
+            ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.95))
+            ctx.setLineWidth(3.5)
+            ctx.strokeEllipse(in: CGRect(x: px - radius, y: py - radius, width: radius * 2, height: radius * 2))
+
+            // Red ring + crosshair + center dot
+            ctx.setStrokeColor(CGColor(red: 0.94, green: 0.16, blue: 0.28, alpha: 0.98))
+            ctx.setLineWidth(2.2)
+            ctx.strokeEllipse(in: CGRect(x: px - radius, y: py - radius, width: radius * 2, height: radius * 2))
+
+            let cross = radius + 6.0
+            ctx.move(to: CGPoint(x: px - cross, y: py))
+            ctx.addLine(to: CGPoint(x: px + cross, y: py))
+            ctx.move(to: CGPoint(x: px, y: py - cross))
+            ctx.addLine(to: CGPoint(x: px, y: py + cross))
+            ctx.strokePath()
+
+            ctx.setFillColor(CGColor(red: 0.94, green: 0.16, blue: 0.28, alpha: 1.0))
+            ctx.fillEllipse(in: CGRect(x: px - 3.2, y: py - 3.2, width: 6.4, height: 6.4))
+        }
+    }
+
+    guard let finalImg = ctx.makeImage() else { return nil }
+    let rep = NSBitmapImageRep(cgImage: finalImg)
+    guard let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: NSNumber(value: quality)]) else {
+        return nil
+    }
+    return "data:image/jpeg;base64," + jpg.base64EncodedString()
 }
 
-let args = CommandLine.arguments
-let cmd = args.count > 1 ? args[1] : "status"
-
-if cmd == "status" {
+func doStatus() -> [String: Any] {
     let win = findMirrorWindow()
     let ax = AXIsProcessTrusted()
     let pe = CGPreflightPostEventAccess()
     let sc = CGPreflightScreenCaptureAccess()
     let winVal: Any = win != nil ? winDict(win!) : NSNull()
-    emitJson([
+    var sckSupported = false
+    if #available(macOS 14.0, *) { sckSupported = true }
+    return [
         "ok": true,
         "platform": "darwin",
+        "sckSupported": sckSupported,
         "found": win != nil,
         "windowFound": win != nil,
         "accessibilityGranted": ax && pe,
@@ -308,42 +410,289 @@ if cmd == "status" {
         "screenRecordingGranted": sc,
         "screenCaptureAccess": sc,
         "window": winVal,
-    ])
+    ]
+}
+
+func doCapture(
+    win: MirrorWin,
+    runOcrFlag: Bool,
+    langCorr: Bool,
+    includeShot: Bool,
+    cropRel: [Double]?,
+    markerRel: [Double]?,
+    sampleRel: [Double]?,
+    maxWidth: Int,
+    quality: Double,
+    scale: Double
+) -> [String: Any] {
+    let t0 = nowMs()
+    let (optImg, backend) = captureWindowImage(win: win, scale: scale)
+    guard let cgImg = optImg else {
+        return ["ok": false, "error": "CAPTURE_FAILED", "message": "无法截取 iPhone 镜像窗口，请确认窗口未最小化并已授予「屏幕录制」权限。"]
+    }
+    let tCap = nowMs()
+
+    let hash = computeFrameHash(cgImg)
+    state.lastImage = cgImg
+    state.lastWindow = win
+    state.lastHash = hash
+
+    let lines = runOcrFlag ? runOcr(cgImg, languageCorrection: langCorr) : []
+    let tOcr = nowMs()
+
+    var out: [String: Any] = [
+        "ok": true,
+        "backend": backend,
+        "window": winDict(win),
+        "imageWidth": cgImg.width,
+        "imageHeight": cgImg.height,
+        "frameHash": hash,
+        "captureMs": Int((tCap - t0).rounded()),
+        "ocrMs": Int((tOcr - tCap).rounded()),
+        "lines": lines,
+    ]
+    if let sr = sampleRel, sr.count == 4 {
+        out["colorSample"] = sampleRedSwitch(cgImg, relRect: sr)
+    }
+    if includeShot {
+        if let url = encodeJpegDataUrl(cgImg, cropRel: cropRel, markerRel: markerRel, maxWidth: maxWidth, quality: quality) {
+            out["screenshotDataUrl"] = url
+        }
+    }
+    return out
+}
+
+func doCropLast(
+    cropRel: [Double]?,
+    markerRel: [Double]?,
+    sampleRel: [Double]?,
+    maxWidth: Int,
+    quality: Double
+) -> [String: Any] {
+    guard let cgImg = state.lastImage else {
+        return ["ok": false, "error": "NO_CACHED_FRAME", "message": "暂无缓存帧，请先调用 capture。"]
+    }
+    var out: [String: Any] = [
+        "ok": true,
+        "frameHash": state.lastHash,
+    ]
+    if let sr = sampleRel, sr.count == 4 {
+        out["colorSample"] = sampleRedSwitch(cgImg, relRect: sr)
+    }
+    if let url = encodeJpegDataUrl(cgImg, cropRel: cropRel, markerRel: markerRel, maxWidth: maxWidth, quality: quality) {
+        out["screenshotDataUrl"] = url
+    }
+    return out
+}
+
+func doWaitChange(win: MirrorWin, prevHash: String, timeoutMs: Double, pollMs: Double, minDiff: Double) -> [String: Any] {
+    let started = nowMs()
+    var lastH = prevHash
+    var changed = false
+    var stableCount = 0
+
+    while nowMs() - started < timeoutMs {
+        let (optImg, _) = captureWindowImage(win: win, scale: 1.0)
+        if let img = optImg {
+            let h = computeFrameHash(img)
+            if !changed {
+                if hashDiffRatio(prevHash, h) >= minDiff {
+                    changed = true
+                    lastH = h
+                    stableCount = 0
+                }
+            } else {
+                if hashDiffRatio(lastH, h) < 0.025 {
+                    stableCount += 1
+                    if stableCount >= 1 {
+                        return [
+                            "ok": true,
+                            "changed": true,
+                            "elapsedMs": Int((nowMs() - started).rounded()),
+                            "frameHash": h,
+                        ]
+                    }
+                } else {
+                    lastH = h
+                    stableCount = 0
+                }
+            }
+        }
+        usleep(useconds_t(max(30.0, pollMs) * 1000.0))
+    }
+    return [
+        "ok": true,
+        "changed": changed,
+        "elapsedMs": Int((nowMs() - started).rounded()),
+        "frameHash": lastH,
+    ]
+}
+
+func doFocus(win: MirrorWin) -> [String: Any] {
+    if let app = NSRunningApplication(processIdentifier: win.pid) {
+        app.activate(options: [.activateIgnoringOtherApps])
+    }
+    usleep(80_000)
+    let safePt = CGPoint(x: win.x + win.w * 0.5, y: win.y + win.h * 0.122)
+    if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: safePt, mouseButton: .left),
+       let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: safePt, mouseButton: .left),
+       let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: safePt, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+        usleep(35_000)
+        down.post(tap: .cghidEventTap)
+        usleep(40_000)
+        up.post(tap: .cghidEventTap)
+    }
+    return ["ok": true, "window": winDict(win)]
+}
+
+func doClick(win: MirrorWin, relX: Double, relY: Double) -> [String: Any] {
+    let pt = CGPoint(x: win.x + win.w * relX, y: win.y + win.h * relY)
+    guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left),
+          let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+          let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) else {
+        return ["ok": false, "error": "CGEVENT_CREATE_FAILED", "message": "无法创建鼠标点击事件，请检查 macOS 辅助功能权限。"]
+    }
+    move.post(tap: .cghidEventTap)
+    usleep(40_000)
+    down.post(tap: .cghidEventTap)
+    usleep(45_000)
+    up.post(tap: .cghidEventTap)
+    return ["ok": true, "x": pt.x, "y": pt.y, "relX": relX, "relY": relY]
+}
+
+func doScroll(win: MirrorWin, deltaPerStep: Int32, steps: Int) -> [String: Any] {
+    let pt = CGPoint(x: win.x + win.w * 0.5, y: win.y + win.h * 0.52)
+    if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+    }
+    usleep(35_000)
+    let totalSteps = max(3, min(40, steps))
+    for i in 0..<totalSteps {
+        guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: deltaPerStep, wheel2: 0, wheel3: 0) else {
+            continue
+        }
+        ev.location = pt
+        ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        let phase: Int64 = (i == 0) ? 1 : (i == totalSteps - 1 ? 4 : 2)
+        ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+        ev.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(deltaPerStep))
+        ev.post(tap: .cghidEventTap)
+        usleep(16_000)
+    }
+    return ["ok": true, "steps": totalSteps, "deltaPerStep": deltaPerStep]
+}
+
+func doubleArray(_ v: Any?) -> [Double]? {
+    guard let arr = v as? [Any] else { return nil }
+    let out = arr.compactMap { ($0 as? NSNumber)?.doubleValue }
+    return out.count == arr.count ? out : nil
+}
+
+func handleCommand(_ req: [String: Any]) -> [String: Any] {
+    let cmd = (req["cmd"] as? String) ?? "status"
+    if cmd == "status" {
+        return doStatus()
+    }
+    if cmd == "crop_last" {
+        return doCropLast(
+            cropRel: doubleArray(req["cropRel"]),
+            markerRel: doubleArray(req["markerRel"]),
+            sampleRel: doubleArray(req["sampleRel"]),
+            maxWidth: (req["maxWidth"] as? NSNumber)?.intValue ?? 380,
+            quality: (req["quality"] as? NSNumber)?.doubleValue ?? 0.65
+        )
+    }
+    guard let win = findMirrorWindow() else {
+        return [
+            "ok": false,
+            "error": "MIRROR_WINDOW_NOT_FOUND",
+            "message": "未找到正在显示的「iPhone 镜像」窗口。请先在 Mac 上打开 iPhone 镜像并进入小红书黑名单页。",
+        ]
+    }
+    if cmd == "capture" {
+        return doCapture(
+            win: win,
+            runOcrFlag: (req["ocr"] as? Bool) ?? true,
+            langCorr: (req["langCorr"] as? Bool) ?? false,
+            includeShot: (req["shot"] as? Bool) ?? false,
+            cropRel: doubleArray(req["cropRel"]),
+            markerRel: doubleArray(req["markerRel"]),
+            sampleRel: doubleArray(req["sampleRel"]),
+            maxWidth: (req["maxWidth"] as? NSNumber)?.intValue ?? 380,
+            quality: (req["quality"] as? NSNumber)?.doubleValue ?? 0.65,
+            scale: (req["scale"] as? NSNumber)?.doubleValue ?? 2.0
+        )
+    }
+    if cmd == "wait_change" {
+        return doWaitChange(
+            win: win,
+            prevHash: (req["prevHash"] as? String) ?? state.lastHash,
+            timeoutMs: (req["timeoutMs"] as? NSNumber)?.doubleValue ?? 2200.0,
+            pollMs: (req["pollMs"] as? NSNumber)?.doubleValue ?? 65.0,
+            minDiff: (req["minDiff"] as? NSNumber)?.doubleValue ?? 0.06
+        )
+    }
+    if cmd == "focus" {
+        return doFocus(win: win)
+    }
+    if cmd == "click" {
+        let rx = (req["relX"] as? NSNumber)?.doubleValue ?? 0.5
+        let ry = (req["relY"] as? NSNumber)?.doubleValue ?? 0.5
+        return doClick(win: win, relX: rx, relY: ry)
+    }
+    if cmd == "scroll" {
+        let delta = Int32((req["delta"] as? NSNumber)?.intValue ?? -32)
+        let steps = (req["steps"] as? NSNumber)?.intValue ?? 14
+        return doScroll(win: win, deltaPerStep: delta, steps: steps)
+    }
+    return ["ok": false, "error": "UNKNOWN_CMD", "message": "Unknown command: \(cmd)"]
+}
+
+let args = CommandLine.arguments
+let cmd = args.count > 1 ? args[1] : "status"
+
+if cmd == "daemon" {
+    while let line = readLine(strippingNewline: true) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { continue }
+        guard let data = trimmed.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            emitJson(["ok": false, "error": "PARSE_ERROR"])
+            continue
+        }
+        let reqId = obj["id"]
+        var res = handleCommand(obj)
+        if let id = reqId { res["id"] = id }
+        emitJson(res)
+    }
     exit(0)
 }
 
-guard let win = findMirrorWindow() else {
-    emitJson(["ok": false, "error": "MIRROR_WINDOW_NOT_FOUND", "message": "未找到正在显示的「iPhone 镜像」窗口。请先在 Mac 上打开 iPhone 镜像并进入小红书黑名单页。"])
-    exit(0)
-}
-
+// One-shot CLI compatibility mode
+var cliReq: [String: Any] = ["cmd": cmd]
 if cmd == "capture" {
-    let includeShot = args.contains("--shot")
-    var cropRel: [Double]? = nil
-    var sampleRel: [Double]? = nil
-    var maxWidth = 460
+    cliReq["shot"] = args.contains("--shot")
     for i in 2..<args.count {
         if args[i] == "--crop", i + 1 < args.count {
             let parts = args[i + 1].split(separator: ",").compactMap { Double($0) }
-            if parts.count == 4 { cropRel = parts }
+            if parts.count == 4 { cliReq["cropRel"] = parts }
+        } else if args[i] == "--marker", i + 1 < args.count {
+            let parts = args[i + 1].split(separator: ",").compactMap { Double($0) }
+            if parts.count == 2 { cliReq["markerRel"] = parts }
         } else if args[i] == "--sample", i + 1 < args.count {
             let parts = args[i + 1].split(separator: ",").compactMap { Double($0) }
-            if parts.count == 4 { sampleRel = parts }
+            if parts.count == 4 { cliReq["sampleRel"] = parts }
         } else if args[i] == "--max-width", i + 1 < args.count, let mw = Int(args[i + 1]) {
-            maxWidth = mw
+            cliReq["maxWidth"] = mw
         }
     }
-    doCapture(win: win, includeShot: includeShot, cropRel: cropRel, sampleRel: sampleRel, maxWidth: maxWidth)
 } else if cmd == "click" {
-    let rx = args.count > 2 ? (Double(args[2]) ?? 0.5) : 0.5
-    let ry = args.count > 3 ? (Double(args[3]) ?? 0.5) : 0.5
-    doClick(win: win, relX: rx, relY: ry)
-} else if cmd == "focus" {
-    doFocus(win: win)
+    cliReq["relX"] = args.count > 2 ? (Double(args[2]) ?? 0.5) : 0.5
+    cliReq["relY"] = args.count > 3 ? (Double(args[3]) ?? 0.5) : 0.5
 } else if cmd == "scroll" {
-    let delta = args.count > 2 ? (Int32(args[2]) ?? -32) : -32
-    let steps = args.count > 3 ? (Int(args[3]) ?? 14) : 14
-    doScroll(win: win, deltaPerStep: delta, steps: steps)
-} else {
-    emitJson(["ok": false, "error": "UNKNOWN_CMD", "message": "Unknown command: \(cmd)"])
+    cliReq["delta"] = args.count > 2 ? (Int(args[2]) ?? -32) : -32
+    cliReq["steps"] = args.count > 3 ? (Int(args[3]) ?? 14) : 14
 }
+
+emitJson(handleCommand(cliReq))

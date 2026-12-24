@@ -9,17 +9,44 @@
   let cachedActiveKeys = [];
   let latestJob = null;
   let reportItems = [];
+  let auditFrames = [];
+  let seenAuditIds = new Set();
   let selectedKeys = new Set();
   let currentFilter = 'all';
+  let currentAuditFilter = 'all';
+  let lightboxFrames = [];
+  let lightboxIndex = 0;
   let isEn = false;
 
   const $ = (id) => document.getElementById(id);
 
+  const STAGE_LABEL_ZH = {
+    blacklist_view: '黑名单屏',
+    tap_row: '点击行',
+    profile_verified: '详情核验',
+    tap_message: '点发私信',
+    tap_chat_more: '点右上...',
+    unblock_before: '关闭开关前',
+    unblock_after: '已删留痕',
+    inspect: '手动探测',
+  };
+
+  const STAGE_LABEL_EN = {
+    blacklist_view: 'Blacklist',
+    tap_row: 'Tap Row',
+    profile_verified: 'Profile',
+    tap_message: 'Tap Msg',
+    tap_chat_more: 'Tap ...',
+    unblock_before: 'Before Off',
+    unblock_after: 'Unblocked',
+    inspect: 'Inspect',
+  };
+
   const I18N_EN = {
     't-title': 'XHS Blacklist Cleaner Console',
-    't-badge': 'Scan Report First · Review & Delete',
+    't-badge': 'Visual Audit Trail · Dual Engine',
     't-subtitle':
-      '1. Scan your blacklist, open profiles to verify "用户已注销" + "小红书号：(null)", capture screenshots, and sort deactivated users to the top. 2. Review & check entries, then unblock automatically via Message → ... → Blacklist Switch OFF.',
+      '1. High-speed blacklist scan streaming every page, red-crosshair click target, and dual-signal profile verification directly into this console. 2. Review sorted deactivated accounts, check targets, and unblock via Message → ... → Blacklist Switch OFF with before/after screenshot proof.',
     'btn-refresh-device': 'Refresh Device',
     'btn-inspect': 'Inspect Screen',
     't-device-card': 'Step 1: Connect Device (iPhone Mirroring / Android)',
@@ -31,12 +58,12 @@
     't-label-max-inspect': 'Max Profiles to Verify',
     't-label-batch-remove': 'Max Unblocks per Batch',
     't-label-delay': 'Delay After Unblock (ms)',
-    't-chk-shots': 'Capture list-row & profile-header evidence screenshots',
+    't-chk-shots': 'Full visual audit trail (blacklist screens, crosshair clicks, profile & delete before/after proof)',
     't-strict-dual': 'Strict dual-signal (require BOTH deactivated name AND null Red ID)',
     't-skip-cached': 'Resume mode: skip previously verified active accounts',
     'btn-scan': '1. Scan & Build Report (Read-Only)',
     'btn-stop': 'Stop Now',
-    'btn-export-html': 'Export HTML Report',
+    'btn-export-html': 'Export HTML Audit Report',
     'btn-export-json': 'Export JSON',
     'btn-clear-cache': 'Reset Active Cache',
     't-stat-status': 'Status',
@@ -44,14 +71,20 @@
     't-stat-checked': 'Profiles Verified',
     't-stat-deactivated': 'Deactivated',
     't-stat-unblocked': 'Unblocked',
-    't-stat-suspected': 'Review Needed',
+    't-stat-speed': 'Frame Speed / Audit',
     't-inspect-card': 'Live Screen Inspector',
     'btn-close-inspect': 'Hide',
+    't-audit-card': 'Live Screen Monitor & Click Audit Timeline',
+    'btn-clear-audit': 'Clear Gallery',
     't-results-card': 'Step 3: Blacklist Report & Selection (Deactivated Sorted First)',
     'btn-select-deactivated': 'Select All Deactivated',
     'btn-select-none': 'Clear Selection',
     't-logs-card': 'Live Logs',
   };
+
+  function stageLabel(stage) {
+    return (isEn ? STAGE_LABEL_EN : STAGE_LABEL_ZH)[stage] || stage || 'Frame';
+  }
 
   function applyLocale(locale) {
     isEn = Boolean(locale && !String(locale).toLowerCase().startsWith('zh'));
@@ -71,9 +104,7 @@
         const loc = data?.uiLocale || data?.locale || data?.context?.uiLocale || data?.context?.locale;
         if (loc) applyLocale(loc);
       }
-    } catch {
-      // Keep zh-CN default
-    }
+    } catch {}
   }
 
   channel.onmessage = function (event) {
@@ -122,7 +153,7 @@
         if (entry.retryTimer) clearInterval(entry.retryTimer);
         pending.delete(reqId);
         reject(new Error(isEn ? 'Timed out waiting for worker' : '等待插件后台响应超时'));
-      }, timeoutMs || 35000);
+      }, timeoutMs || 45000);
     });
   }
 
@@ -219,15 +250,114 @@
     box.scrollTop = box.scrollHeight;
   }
 
-  function openLightbox(src) {
-    $('lightbox-img').src = src;
+  function showLightboxAt(frames, index) {
+    if (!frames || frames.length === 0) return;
+    lightboxFrames = frames;
+    lightboxIndex = Math.max(0, Math.min(frames.length - 1, index));
+    const cur = lightboxFrames[lightboxIndex];
+    $('lightbox-img').src = cur.imageDataUrl || cur.src;
+    const idxText = lightboxFrames.length > 1 ? ` (${lightboxIndex + 1}/${lightboxFrames.length})` : '';
+    $('lightbox-title').textContent = (cur.label || '截图预览') + idxText;
+    $('btn-lb-prev').classList.toggle('hidden', lightboxFrames.length <= 1);
+    $('btn-lb-next').classList.toggle('hidden', lightboxFrames.length <= 1);
+    $('btn-lb-prev').disabled = lightboxIndex <= 0;
+    $('btn-lb-next').disabled = lightboxIndex >= lightboxFrames.length - 1;
     $('lightbox').classList.remove('hidden');
+  }
+
+  function openLightbox(src, label) {
+    showLightboxAt([{ imageDataUrl: src, label: label || '截图预览' }], 0);
   }
 
   function setStatusPill(kind, text) {
     const pill = $('device-status-pill');
     pill.className = `status-dot ${kind || ''}`;
     pill.textContent = text;
+  }
+
+  function pushLocalAuditFrame(frame) {
+    if (!frame || !frame.imageDataUrl) return;
+    const id = frame.id || `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    if (seenAuditIds.has(id)) return;
+    seenAuditIds.add(id);
+    const normalized = { ...frame, id };
+    auditFrames.push(normalized);
+    if (auditFrames.length > 180) {
+      auditFrames.splice(0, auditFrames.length - 180);
+    }
+    renderLiveMonitor(normalized);
+    renderAuditStrip();
+  }
+
+  function renderLiveMonitor(frame) {
+    if (!frame || !frame.imageDataUrl) return;
+    const img = $('live-monitor-img');
+    img.src = frame.imageDataUrl;
+    img.classList.remove('hidden');
+    img.onclick = () => openLightbox(frame.imageDataUrl, frame.label || stageLabel(frame.stage));
+    $('t-live-placeholder').classList.add('hidden');
+    $('live-stage-pill').textContent = stageLabel(frame.stage);
+    $('live-time-label').textContent = frame.at ? new Date(frame.at).toLocaleTimeString() : new Date().toLocaleTimeString();
+    $('live-caption').textContent = frame.label || '';
+  }
+
+  function filterAuditFrames() {
+    if (currentAuditFilter === 'blacklist') {
+      return auditFrames.filter((f) => f.stage === 'blacklist_view' || f.stage === 'inspect');
+    }
+    if (currentAuditFilter === 'actions') {
+      return auditFrames.filter((f) => f.stage !== 'blacklist_view');
+    }
+    return auditFrames;
+  }
+
+  function renderAuditStrip() {
+    const filtered = filterAuditFrames();
+    $('audit-count').textContent = isEn
+      ? `${auditFrames.length} audit frames recorded · Click any frame to inspect`
+      : `已记录 ${auditFrames.length} 帧操作截图 · 点击任意画面可放大逐帧回看`;
+
+    const strip = $('audit-strip');
+    strip.innerHTML = '';
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'audit-empty';
+      empty.textContent = isEn
+        ? 'No audit frames yet. Click Inspect Screen or Start Scan to stream live frames here.'
+        : '暂无操作留痕帧。运行扫描或删除后，每次查看黑名单、点击头像、核验主页、关闭拉黑开关的截图都会按时间顺序沉淀在这里。';
+      strip.appendChild(empty);
+      return;
+    }
+
+    // Show newest frames first so the user sees the latest click & deletion proof immediately
+    const ordered = filtered.slice().reverse();
+    ordered.forEach((frame, idx) => {
+      const card = document.createElement('div');
+      card.className = 'audit-frame-card';
+      card.addEventListener('click', () => showLightboxAt(ordered, idx));
+
+      const img = document.createElement('img');
+      img.src = frame.imageDataUrl;
+      img.alt = frame.label || frame.stage;
+
+      const meta = document.createElement('div');
+      meta.className = 'audit-frame-meta';
+      const badge = document.createElement('span');
+      badge.className = `stage-badge stage-${frame.stage || 'blacklist_view'}`;
+      badge.textContent = stageLabel(frame.stage);
+      const time = document.createElement('span');
+      time.className = 'muted';
+      time.style.fontSize = '10px';
+      time.textContent = frame.at ? new Date(frame.at).toLocaleTimeString() : '';
+      meta.append(badge, time);
+
+      const label = document.createElement('div');
+      label.className = 'audit-frame-label';
+      label.textContent = frame.label || stageLabel(frame.stage);
+
+      card.append(img, meta, label);
+      strip.appendChild(card);
+    });
   }
 
   async function refreshDevices() {
@@ -244,7 +374,7 @@
         const m = info.mirror || {};
         if (m.unsupportedPlatform) {
           setStatusPill('err', isEn ? 'macOS only' : '仅限 macOS');
-          $('device-meta').textContent = m.message || (isEn ? 'iPhone Mirroring requires macOS 15+.' : 'iPhone 镜像模式仅支持 macOS 15+，请切换到 Android ADB 模式。');
+          $('device-meta').textContent = m.message || 'iPhone 镜像模式仅支持 macOS 15+，请切换到 Android ADB 模式。';
           return;
         }
         if (!m.found) {
@@ -257,15 +387,12 @@
         const srOk = m.screenRecordingGranted !== false;
         const axOk = m.accessibilityGranted !== false;
         const w = m.window || {};
+        const sckTag = m.sckSupported ? ' · SCK内存加速' : '';
         const permStr = isEn
           ? `ScreenRec:${srOk ? 'OK' : 'NO'} · Accessibility:${axOk ? 'OK' : 'NO'}`
           : `屏幕录制:${srOk ? '已授权' : '未授权'} · 辅助功能:${axOk ? '已授权' : '未授权'}`;
-        if (!srOk || !axOk) {
-          setStatusPill('warn', isEn ? 'Permission needed' : '缺少权限');
-        } else {
-          setStatusPill('ok', isEn ? 'Mirror Ready' : '镜像已就绪');
-        }
-        $('device-meta').textContent = `${w.owner || 'iPhone镜像'} (${Math.round(w.width || 0)}×${Math.round(w.height || 0)}, wid=${w.id || '-'}) · ${permStr}`;
+        setStatusPill(!srOk || !axOk ? 'warn' : 'ok', !srOk || !axOk ? (isEn ? 'Permission needed' : '缺少权限') : (isEn ? 'Mirror Ready' : '镜像已就绪'));
+        $('device-meta').textContent = `${w.owner || 'iPhone镜像'} (${Math.round(w.width || 0)}×${Math.round(w.height || 0)}, wid=${w.id || '-'}${sckTag}) · ${permStr}`;
         return;
       }
 
@@ -286,9 +413,7 @@
 
       if (!info.adb?.available) {
         setStatusPill('err', isEn ? 'adb missing' : '未找到 adb');
-        $('device-meta').textContent = isEn
-          ? 'No adb binary found. Enable Android automation in Cindy Settings or set custom adb path.'
-          : '未找到 adb。请在 Cindy「设置 → 自动操作」开启 Android 自动化或填写自定义路径。';
+        $('device-meta').textContent = '未找到 adb。请在 Cindy「设置 → 自动操作」开启 Android 自动化或填写自定义路径。';
         return;
       }
       const readyCount = (info.devices || []).filter((d) => d.ready).length;
@@ -321,9 +446,12 @@
       }, 60000);
 
       $('inspect-card').classList.remove('hidden');
+      const timing = typeof data.captureMs === 'number' ? ` · 抓屏 ${data.captureMs}ms + OCR ${data.ocrMs || 0}ms` : '';
       const summary = {
         driver: data.driver || cfg.driver,
+        backend: data.backend,
         detectedPage: data.detectedPage,
+        paused: data.paused?.paused ? data.paused : undefined,
         foreground: data.foreground,
         window: data.window,
         screenSize: data.screenSize,
@@ -346,7 +474,7 @@
       const container = $('inspect-summary');
       container.innerHTML = '';
       const heading = document.createElement('div');
-      heading.textContent = `引擎：${data.driver || cfg.driver} · 识别页面：${data.detectedPage} · 黑名单行：${data.blacklist?.rowCount || 0} 条`;
+      heading.textContent = `引擎：${data.driver || cfg.driver} · 识别页面：${data.detectedPage} · 黑名单行：${data.blacklist?.rowCount || 0} 条${timing}`;
       const pre = document.createElement('pre');
       pre.textContent = JSON.stringify(summary, null, 2);
       container.append(heading, pre);
@@ -354,10 +482,16 @@
       if (data.screenshotDataUrl) {
         $('inspect-shot').src = data.screenshotDataUrl;
         $('inspect-shot-wrap').classList.remove('hidden');
+        pushLocalAuditFrame({
+          stage: data.detectedPage === 'blacklist_list' ? 'blacklist_view' : 'inspect',
+          label: `手动探测：${data.detectedPage} (${data.blacklist?.rowCount || 0} 行)`,
+          at: new Date().toISOString(),
+          imageDataUrl: data.screenshotDataUrl,
+        });
       } else {
         $('inspect-shot-wrap').classList.add('hidden');
       }
-      appendLocalLog('info', `探测当前屏完成：${data.detectedPage}`);
+      appendLocalLog('info', `探测当前屏完成：${data.detectedPage}${timing}`);
     } catch (err) {
       appendLocalLog('error', err.message || String(err));
     } finally {
@@ -387,7 +521,6 @@
     for (const item of filtered) {
       const tr = document.createElement('tr');
 
-      // Checkbox
       const tdChk = document.createElement('td');
       const cb = document.createElement('input');
       cb.type = 'checkbox';
@@ -400,7 +533,6 @@
       });
       tdChk.appendChild(cb);
 
-      // List info + list screenshot
       const tdList = document.createElement('td');
       const nameDiv = document.createElement('div');
       nameDiv.style.fontWeight = '600';
@@ -411,112 +543,156 @@
         img.className = 'thumb-row';
         img.src = item.listScreenshot;
         img.alt = item.displayName || 'list row';
-        img.addEventListener('click', () => openLightbox(item.listScreenshot));
+        img.addEventListener('click', () => openLightbox(item.listScreenshot, `列表行截图：${item.displayName}`));
         tdList.appendChild(img);
       }
 
-      // Profile status screenshot
       const tdProf = document.createElement('td');
       if (item.profileScreenshot) {
         const img = document.createElement('img');
         img.className = 'thumb-profile';
         img.src = item.profileScreenshot;
-        img.alt = 'profile detail';
-        img.addEventListener('click', () => openLightbox(item.profileScreenshot));
+        img.alt = 'profile header';
+        img.addEventListener('click', () => openLightbox(item.profileScreenshot, `详情页核验截图：${item.displayName}`));
         tdProf.appendChild(img);
       } else {
-        tdProf.textContent = item.verdict === 'ACTIVE' ? (isEn ? '(Active)' : '（活跃未截图）') : '-';
+        tdProf.innerHTML = '<span class="muted">-</span>';
       }
 
-      // Verdict + dual signal evidence
-      const tdEv = document.createElement('td');
+      const tdVerdict = document.createElement('td');
       const tag = document.createElement('span');
-      if (item.verdict === 'CONFIRMED_DEACTIVATED') {
-        tag.className = 'tag tag-deactivated';
-        tag.textContent = isEn ? 'Confirmed Deactivated' : '确认已注销（双信号）';
-      } else if (item.verdict === 'SUSPECTED_REVIEW') {
-        tag.className = 'tag tag-suspected';
-        tag.textContent = isEn ? 'Review Needed' : '单信号待核对';
-      } else if (item.verdict === 'ACTIVE') {
-        tag.className = 'tag tag-active';
-        tag.textContent = isEn ? 'Active' : '活跃账号';
-      } else {
-        tag.className = 'tag tag-other';
-        tag.textContent = item.verdict;
-      }
-      tdEv.appendChild(tag);
-      const evDiv = document.createElement('div');
-      evDiv.className = 'evidence-text';
-      const sig = item.signals || {};
-      evDiv.textContent = [sig.matchedNameText, sig.redIdRawText].filter(Boolean).join(' · ') || item.reason || '-';
-      tdEv.appendChild(evDiv);
-
-      // Action status
-      const tdAct = document.createElement('td');
-      const statusMap = {
-        pending_review: isEn ? 'Ready to delete' : '待用户确认删除',
-        unblocked: isEn ? 'Unblocked' : '已解除拉黑',
-        unblock_failed: isEn ? 'Failed' : '移除失败',
-        skipped_fail_closed: isEn ? 'Skipped (Review)' : '已跳过待核对',
-        kept: isEn ? 'Kept' : '保留',
+      const verdictMap = {
+        CONFIRMED_DEACTIVATED: ['tag-deactivated', isEn ? 'Deactivated (2-Signal)' : '确认已注销（双信号）'],
+        SUSPECTED_REVIEW: ['tag-suspected', isEn ? 'Review Needed' : '单信号待核对'],
+        ACTIVE: ['tag-active', isEn ? 'Active' : '活跃账号'],
       };
-      tdAct.textContent = statusMap[item.actionTaken] || item.actionTaken || '-';
+      const [cls, label] = verdictMap[item.verdict] || ['tag-other', item.verdict || '-'];
+      tag.className = `tag ${cls}`;
+      tag.textContent = label;
+      tdVerdict.appendChild(tag);
+
+      const ev = document.createElement('div');
+      ev.className = 'evidence-text';
+      const sig = item.signals || {};
+      const parts = [];
+      if (sig.matchedNameText) parts.push(`名称: ${sig.matchedNameText}`);
+      if (sig.redIdRawText) parts.push(sig.redIdRawText);
+      else if (sig.redIdValue) parts.push(`小红书号: ${sig.redIdValue}`);
+      ev.textContent = parts.join(' · ') || item.reason || '-';
+      tdVerdict.appendChild(ev);
+
+      const tdAction = document.createElement('td');
+      const actionMap = {
+        pending_review: isEn ? 'Pending review' : '待勾选删除',
+        unblocked: isEn ? 'Unblocked ✓' : '已解除拉黑 ✓',
+        kept: isEn ? 'Kept' : '保留',
+        needs_review: isEn ? 'Manual check' : '待人工核对',
+        unblock_failed: isEn ? 'Failed' : '解除失败',
+        skipped: isEn ? 'Skipped' : '已跳过',
+      };
+      const actDiv = document.createElement('div');
+      actDiv.style.fontWeight = item.actionTaken === 'unblocked' ? '600' : '400';
+      if (item.actionTaken === 'unblocked') actDiv.style.color = '#15803d';
+      actDiv.textContent = actionMap[item.actionTaken] || item.actionTaken || '-';
+      tdAction.appendChild(actDiv);
+
       if (item.error) {
-        const errEl = document.createElement('div');
-        errEl.className = 'evidence-text';
-        errEl.textContent = item.error;
-        tdAct.appendChild(errEl);
+        const errDiv = document.createElement('div');
+        errDiv.style.color = '#dc2626';
+        errDiv.style.fontSize = '11px';
+        errDiv.textContent = item.error;
+        tdAction.appendChild(errDiv);
       }
 
-      tr.append(tdChk, tdList, tdProf, tdEv, tdAct);
+      if (Array.isArray(item.proofShots) && item.proofShots.length > 0) {
+        const proofWrap = document.createElement('div');
+        proofWrap.className = 'proof-mini-row';
+        item.proofShots.slice(0, 5).forEach((shot, sIdx) => {
+          const tImg = document.createElement('img');
+          tImg.className = 'proof-mini-thumb';
+          tImg.src = shot.imageDataUrl;
+          tImg.title = shot.label || stageLabel(shot.stage);
+          tImg.addEventListener('click', () => showLightboxAt(item.proofShots, sIdx));
+          proofWrap.appendChild(tImg);
+        });
+        const btnProof = document.createElement('button');
+        btnProof.type = 'button';
+        btnProof.className = 'btn btn-ghost btn-sm';
+        btnProof.textContent = isEn
+          ? `Audit (${item.proofShots.length})`
+          : `完整留痕 (${item.proofShots.length}张)`;
+        btnProof.addEventListener('click', () => showLightboxAt(item.proofShots, 0));
+        proofWrap.appendChild(btnProof);
+        tdAction.appendChild(proofWrap);
+      }
+
+      tr.append(tdChk, tdList, tdProf, tdVerdict, tdAction);
       tbody.appendChild(tr);
     }
     updateSelectionUi();
   }
 
-  function mergeItemsIntoReport(incomingItems, mode) {
-    if (!Array.isArray(incomingItems) || incomingItems.length === 0) return;
-    if (mode === 'scan') {
-      reportItems = incomingItems.slice();
-      // Auto-select ONLY dual-signal CONFIRMED_DEACTIVATED items
-      selectedKeys = new Set(
-        reportItems
-          .filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED' && it.actionTaken !== 'unblocked')
-          .map((it) => it.rowKey)
-      );
-    } else {
-      // Merge deletion results back into existing reportItems
-      const byKey = new Map(reportItems.map((it) => [it.rowKey, it]));
-      for (const upd of incomingItems) {
-        const existing = byKey.get(upd.rowKey);
-        if (existing) {
-          existing.actionTaken = upd.actionTaken;
-          existing.error = upd.error;
-          existing.unblockMethod = upd.unblockMethod;
-          if (upd.actionTaken === 'unblocked') selectedKeys.delete(upd.rowKey);
-        } else {
-          reportItems.push(upd);
-        }
+  function mergeItemsIntoReport(incoming, jobMode) {
+    if (!Array.isArray(incoming) || incoming.length === 0) return;
+    const map = new Map(reportItems.map((it) => [it.rowKey, it]));
+    for (const item of incoming) {
+      const prev = map.get(item.rowKey);
+      const mergedProofs = [];
+      const seenProofIds = new Set();
+      for (const p of [...(prev?.proofShots || []), ...(item.proofShots || [])]) {
+        const k = p.id || `${p.stage}_${p.at}`;
+        if (seenProofIds.has(k)) continue;
+        seenProofIds.add(k);
+        mergedProofs.push(p);
+      }
+      const merged = prev
+        ? {
+            ...prev,
+            ...item,
+            listScreenshot: item.listScreenshot || prev.listScreenshot,
+            profileScreenshot: item.profileScreenshot || prev.profileScreenshot,
+            proofShots: mergedProofs,
+          }
+        : { ...item, proofShots: mergedProofs };
+      map.set(item.rowKey, merged);
+
+      if (jobMode === 'scan' && merged.verdict === 'CONFIRMED_DEACTIVATED' && merged.actionTaken !== 'unblocked') {
+        selectedKeys.add(merged.rowKey);
+      }
+      if (merged.actionTaken === 'unblocked') {
+        selectedKeys.delete(merged.rowKey);
       }
     }
+    const rank = { CONFIRMED_DEACTIVATED: 0, SUSPECTED_REVIEW: 1, LOAD_TIMEOUT: 2, ACTIVE: 3 };
+    reportItems = Array.from(map.values()).sort((a, b) => {
+      const ra = rank[a.verdict] ?? 4;
+      const rb = rank[b.verdict] ?? 4;
+      if (ra !== rb) return ra - rb;
+      return (a.orderIndex ?? 0) - (b.orderIndex ?? 0);
+    });
     renderTable();
   }
 
   function renderJob(job) {
     if (!job) return;
     latestJob = job;
-
-    const statusLabels = isEn
-      ? { idle: 'Idle', running: 'Running', completed: 'Done', stopped: 'Stopped', error: 'Error' }
-      : { idle: '空闲', running: '运行中', completed: '已完成', stopped: '已停止', error: '异常' };
-
-    $('stat-status').textContent = statusLabels[job.status] || job.status || 'idle';
     const s = job.stats || {};
+    const statusMap = {
+      idle: isEn ? 'Idle' : '空闲',
+      running: isEn ? 'Running' : '运行中',
+      completed: isEn ? 'Done' : '已完成',
+      stopped: isEn ? 'Stopped' : '已暂停',
+      failed: isEn ? 'Error' : '异常',
+    };
+    $('stat-status').textContent = statusMap[job.status] || job.status;
     $('stat-listed').textContent = String(s.listedTotal || 0);
     $('stat-checked').textContent = String(s.checked || 0);
     $('stat-deactivated').textContent = String(s.deactivated || 0);
     $('stat-unblocked').textContent = String(s.unblocked || 0);
-    $('stat-suspected').textContent = String(s.suspected || 0);
+
+    const m = job.metrics || {};
+    const framePart = m.avgFrameMs ? `${m.avgFrameMs}ms/帧` : '-';
+    $('stat-speed').textContent = `${framePart} · ${auditFrames.length}张`;
 
     const running = job.status === 'running';
     $('btn-scan').disabled = running;
@@ -524,6 +700,26 @@
     $('current-target-label').textContent = job.currentTarget?.displayName
       ? `正在处理：${job.currentTarget.displayName}`
       : (job.stopReason ? String(job.stopReason) : '');
+
+    if (Array.isArray(job.auditFrames) && job.auditFrames.length > 0) {
+      let added = false;
+      for (const f of job.auditFrames) {
+        if (!f || !f.id || seenAuditIds.has(f.id)) continue;
+        seenAuditIds.add(f.id);
+        auditFrames.push(f);
+        added = true;
+      }
+      if (auditFrames.length > 180) {
+        auditFrames.splice(0, auditFrames.length - 180);
+      }
+      if (added) {
+        renderAuditStrip();
+        $('stat-speed').textContent = `${framePart} · ${auditFrames.length}张`;
+      }
+    }
+    if (job.liveFrame) {
+      renderLiveMonitor(job.liveFrame);
+    }
 
     mergeItemsIntoReport(job.items, job.mode);
 
@@ -569,7 +765,7 @@
       } catch (err) {
         appendLocalLog('warn', `轮询状态失败：${err.message || err}`);
       }
-    }, 1000);
+    }, 600);
   }
 
   async function startScan() {
@@ -580,7 +776,7 @@
         ...cfg,
         mode: 'scan',
         cachedActiveKeys: cfg.skipCachedActive ? cachedActiveKeys : [],
-      }, 25000);
+      }, 45000);
       renderJob(res.job);
       startPolling();
     } catch (err) {
@@ -599,7 +795,7 @@
         mode: 'delete_selected',
         selectedRowKeys: Array.from(selectedKeys),
         selectedDisplayNames: names,
-      }, 25000);
+      }, 45000);
       renderJob(res.job);
       startPolling();
     } catch (err) {
@@ -630,37 +826,49 @@
         const sig = it.signals || {};
         const ev = [sig.matchedNameText, sig.redIdRawText].filter(Boolean).join(' · ') || it.reason || '-';
         const listImg = it.listScreenshot ? `<img src="${it.listScreenshot}" style="max-width:180px;max-height:54px;border-radius:6px;display:block;margin-top:4px">` : '';
-        const profImg = it.profileScreenshot ? `<img src="${it.profileScreenshot}" style="max-width:220px;max-height:96px;border-radius:8px;display:block">` : '-';
+        const profImg = it.profileScreenshot ? `<img src="${it.profileScreenshot}" style="max-width:210px;max-height:92px;border-radius:8px;display:block">` : '-';
+        const proofImgs = (it.proofShots || [])
+          .map((p) => `<div style="display:inline-block;margin:2px;text-align:center"><img src="${p.imageDataUrl}" style="height:110px;border-radius:6px;border:1px solid #ddd;display:block"><div style="font-size:10px;color:#555;max-width:84px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(p.label || p.stage)}</div></div>`)
+          .join('');
         return `<tr>
           <td><strong>${escapeHtml(it.displayName || it.rowKey)}</strong>${listImg}</td>
           <td>${profImg}</td>
           <td><b>${escapeHtml(it.verdict)}</b><div style="color:#666;font-size:12px">${escapeHtml(ev)}</div></td>
-          <td>${escapeHtml(it.actionTaken || '-')}</td>
+          <td><div><b>${escapeHtml(it.actionTaken || '-')}</b></div><div style="margin-top:4px">${proofImgs || '-'}</div></td>
         </tr>`;
       })
       .join('\n');
 
+    const galleryHtml = auditFrames
+      .map((f) => `<div style="width:148px;border:1px solid #e5e7eb;border-radius:10px;padding:6px;background:#fff"><img src="${f.imageDataUrl}" style="width:100%;height:220px;object-fit:contain;border-radius:6px;display:block"><div style="font-size:11px;font-weight:600;margin-top:4px">${escapeHtml(stageLabel(f.stage))}</div><div style="font-size:10.5px;color:#666">${escapeHtml(f.label || '')}</div><div style="font-size:10px;color:#999">${escapeHtml(f.at ? new Date(f.at).toLocaleTimeString() : '')}</div></div>`)
+      .join('\n');
+
     const s = latestJob?.stats || {};
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>小红书黑名单清理报告</title>
-<style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#1a1a1a}
-table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border-bottom:1px solid #e5e7eb;padding:10px;text-align:left;vertical-align:middle}
-th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap;margin:14px 0}.stat{padding:10px 14px;border:1px solid #e5e7eb;border-radius:10px;min-width:120px}</style>
-</head><body><h1>小红书黑名单清理报告</h1><p>导出时间：${escapeHtml(new Date().toLocaleString())}</p>
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>小红书黑名单清理留痕报告</title>
+<style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;max-width:1180px;margin:24px auto;padding:0 16px;color:#1a1a1a;background:#fafafa}
+table{width:100%;border-collapse:collapse;margin-top:16px;background:#fff}th,td{border-bottom:1px solid #e5e7eb;padding:10px;text-align:left;vertical-align:top}
+th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap;margin:14px 0}.stat{padding:10px 14px;border:1px solid #e5e7eb;border-radius:10px;min-width:120px;background:#fff}
+.gallery{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}</style>
+</head><body><h1>小红书黑名单清理全链路留痕报告</h1><p>导出时间：${escapeHtml(new Date().toLocaleString())} · 共保存 ${auditFrames.length} 帧操作留痕截图</p>
 <div class="stats">
 <div class="stat"><div>扫描列表行</div><h2>${s.listedTotal || reportItems.length}</h2></div>
 <div class="stat"><div>核验详情页</div><h2>${s.checked || 0}</h2></div>
 <div class="stat"><div>确认已注销</div><h2 style="color:#16a34a">${s.deactivated || 0}</h2></div>
 <div class="stat"><div>已解除拉黑</div><h2 style="color:#e02442">${s.unblocked || 0}</h2></div>
-<div class="stat"><div>单信号待核对</div><h2 style="color:#d97706">${s.suspected || 0}</h2></div>
+<div class="stat"><div>操作留痕帧</div><h2>${auditFrames.length}</h2></div>
 </div>
-<table><thead><tr><th>列表信息与截图</th><th>详情页状态截图</th><th>判定与双信号证据</th><th>执行状态</th></tr></thead>
-<tbody>${rowsHtml || '<tr><td colspan="4">无记录</td></tr>'}</tbody></table></body></html>`;
+<h2>账号核验与删除留痕明细</h2>
+<table><thead><tr><th>列表信息与截图</th><th>详情页状态截图</th><th>判定与双信号证据</th><th>执行状态与点击/删后留痕</th></tr></thead>
+<tbody>${rowsHtml || '<tr><td colspan="4">无记录</td></tr>'}</tbody></table>
+<h2 style="margin-top:28px">全过程操作画廊（按时间顺序）</h2>
+<div class="gallery">${galleryHtml || '<p>暂无画廊截图</p>'}</div>
+</body></html>`;
 
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `xhs-blacklist-report-${Date.now()}.html`;
+    a.download = `xhs-blacklist-audit-report-${Date.now()}.html`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
@@ -671,12 +879,13 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
       cachedActiveCount: cachedActiveKeys.length,
       job: latestJob,
       reportItems,
+      auditFrames,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `xhs-blacklist-report-${Date.now()}.json`;
+    a.download = `xhs-blacklist-audit-report-${Date.now()}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
@@ -699,6 +908,11 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
     await persistConfig();
     appendLocalLog('info', '已清空活跃账号缓存。');
   });
+  $('btn-clear-audit').addEventListener('click', () => {
+    auditFrames = [];
+    seenAuditIds.clear();
+    renderAuditStrip();
+  });
   $('btn-select-deactivated').addEventListener('click', () => {
     selectedKeys = new Set(
       reportItems
@@ -712,8 +926,16 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
     renderTable();
   });
   $('btn-close-lightbox').addEventListener('click', () => $('lightbox').classList.add('hidden'));
+  $('btn-lb-prev').addEventListener('click', () => showLightboxAt(lightboxFrames, lightboxIndex - 1));
+  $('btn-lb-next').addEventListener('click', () => showLightboxAt(lightboxFrames, lightboxIndex + 1));
   $('lightbox').addEventListener('click', (e) => {
     if (e.target === $('lightbox')) $('lightbox').classList.add('hidden');
+  });
+  document.addEventListener('keydown', (e) => {
+    if ($('lightbox').classList.contains('hidden')) return;
+    if (e.key === 'Escape') $('lightbox').classList.add('hidden');
+    if (e.key === 'ArrowLeft' && lightboxIndex > 0) showLightboxAt(lightboxFrames, lightboxIndex - 1);
+    if (e.key === 'ArrowRight' && lightboxIndex < lightboxFrames.length - 1) showLightboxAt(lightboxFrames, lightboxIndex + 1);
   });
 
   $('filter-group').addEventListener('click', (e) => {
@@ -724,6 +946,16 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
       el.classList.toggle('active', el === btn);
     }
     renderTable();
+  });
+
+  $('audit-filter-group').addEventListener('click', (e) => {
+    const btn = e.target.closest('.chip');
+    if (!btn) return;
+    currentAuditFilter = btn.dataset.auditFilter || 'all';
+    for (const el of $('audit-filter-group').querySelectorAll('.chip')) {
+      el.classList.toggle('active', el === btn);
+    }
+    renderAuditStrip();
   });
 
   (async function init() {

@@ -12,10 +12,10 @@
       <div class="hero-main">
         <div class="hero-title-row">
           <h1 id="t-title">小红书黑名单清理控制台</h1>
-          <span class="pill pill-accent" id="t-badge">先扫描出报告 · 勾选后删除</span>
+          <span class="pill pill-accent" id="t-badge">全链路截图留痕 · 高速双引擎</span>
         </div>
         <p class="subtitle" id="t-subtitle">
-          1. 扫描黑名单并点进头像核验「用户已注销 + 小红书号：(null)」，采集列表与详情页截图证据并把符合条件的已注销账号排在最前；2. 人工核对勾选后，自动走「发私信 → 右上角 ... → 关闭加入黑名单开关」精准解除拉黑。
+          1. 高速扫描黑名单并把每次翻页、点击坐标红十字、详情页双信号核验画面实时输出到控制台；2. 人工审核置顶的已注销账号并勾选后，走「发私信 → 右上角 ... → 关闭加入黑名单开关」解除拉黑，全程保留删前/删后截图档案。
         </p>
       </div>
       <div class="hero-actions">
@@ -35,7 +35,7 @@
           <label class="field">
             <span id="t-label-driver">控制引擎</span>
             <select id="select-driver">
-              <option value="iphone_mirror">macOS + iPhone 镜像（推荐 iPhone 用户，免数据线/越狱）</option>
+              <option value="iphone_mirror">macOS + iPhone 镜像（推荐 iPhone 用户 · SCK 高速内存截屏）</option>
               <option value="adb">Android 手机 / 模拟器（ADB USB 调试）</option>
             </select>
           </label>
@@ -91,7 +91,7 @@
         <div class="toggle-row">
           <label class="checkbox-label">
             <input id="chk-screenshots" type="checkbox" checked>
-            <span id="t-chk-shots">采集列表行与详情页头部截图证据（展示在下方控制台与导出报告中）</span>
+            <span id="t-chk-shots">全链路截图留痕（实时输出黑名单屏、点击红十字落点、详情核验与删除前后证据）</span>
           </label>
           <label class="checkbox-label">
             <input id="chk-strict-dual" type="checkbox" checked>
@@ -107,7 +107,7 @@
           <button class="btn btn-primary" id="btn-scan" type="button">1. 扫描生成报告（只读）</button>
           <button class="btn btn-danger-outline" id="btn-delete-selected" type="button" disabled>2. 删除选中账号 (0)</button>
           <button class="btn btn-danger" id="btn-stop" type="button" disabled>立即停止</button>
-          <button class="btn btn-ghost" id="btn-export-html" type="button">导出 HTML 报告</button>
+          <button class="btn btn-ghost" id="btn-export-html" type="button">导出 HTML 留痕报告</button>
           <button class="btn btn-ghost" id="btn-export-json" type="button">导出 JSON</button>
           <button class="btn btn-ghost" id="btn-clear-cache" type="button">清空活跃缓存</button>
         </div>
@@ -136,8 +136,8 @@
         <div class="stat-value" id="stat-unblocked">0</div>
       </div>
       <div class="stat-tile stat-warn">
-        <div class="stat-label" id="t-stat-suspected">单信号待核对</div>
-        <div class="stat-value" id="stat-suspected">0</div>
+        <div class="stat-label" id="t-stat-speed">引擎耗时 / 留痕帧</div>
+        <div class="stat-value stat-value-sm" id="stat-speed">-</div>
       </div>
     </section>
 
@@ -150,6 +150,41 @@
         <div class="inspect-summary" id="inspect-summary"></div>
         <div class="inspect-shot-wrap hidden" id="inspect-shot-wrap">
           <img id="inspect-shot" alt="Device screen preview">
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="audit-card">
+      <div class="card-head wrap-head">
+        <div>
+          <h2 id="t-audit-card">实时画面与点击操作留痕（红十字标注每次真实落点）</h2>
+          <span class="muted" id="audit-count">已记录 0 帧操作截图 · 点击任意画面可放大逐帧回看</span>
+        </div>
+        <div class="toolbar">
+          <div class="filter-group" id="audit-filter-group">
+            <button class="chip active" data-audit-filter="all" type="button">全部画面</button>
+            <button class="chip" data-audit-filter="actions" type="button">点击与删除留痕</button>
+            <button class="chip" data-audit-filter="blacklist" type="button">黑名单列表屏</button>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btn-clear-audit" type="button">清空画廊</button>
+        </div>
+      </div>
+      <div class="audit-layout">
+        <div class="live-monitor" id="live-monitor">
+          <div class="live-monitor-head">
+            <span class="pill" id="live-stage-pill">等待画面</span>
+            <span class="muted" id="live-time-label">--:--:--</span>
+          </div>
+          <div class="live-monitor-body" id="live-monitor-body">
+            <div class="live-placeholder" id="t-live-placeholder">点击「探测当前屏」或「1. 扫描生成报告」后，这里将实时呈现手机画面与红十字点击标注。</div>
+            <img id="live-monitor-img" class="hidden" alt="Live screen">
+          </div>
+          <div class="live-caption" id="live-caption">尚未采集画面</div>
+        </div>
+        <div class="audit-strip-wrap">
+          <div class="audit-strip" id="audit-strip">
+            <div class="audit-empty" id="t-audit-empty">暂无操作留痕帧。运行扫描或删除后，每次查看黑名单、点击头像、核验主页、关闭拉黑开关的截图都会按时间顺序沉淀在这里。</div>
+          </div>
         </div>
       </div>
     </section>
@@ -179,7 +214,7 @@
               <th>列表信息与截图</th>
               <th>详情页状态截图</th>
               <th>判定与双信号证据</th>
-              <th>执行状态</th>
+              <th>执行状态与全链路留痕</th>
             </tr>
           </thead>
           <tbody id="results-tbody">
@@ -202,7 +237,14 @@
 
   <div class="lightbox hidden" id="lightbox">
     <div class="lightbox-inner">
-      <button class="btn btn-secondary btn-sm lightbox-close" id="btn-close-lightbox" type="button">关闭</button>
+      <div class="lightbox-bar">
+        <span class="lightbox-title" id="lightbox-title">截图预览</span>
+        <div class="lightbox-controls">
+          <button class="btn btn-secondary btn-sm hidden" id="btn-lb-prev" type="button">上一帧</button>
+          <button class="btn btn-secondary btn-sm hidden" id="btn-lb-next" type="button">下一帧</button>
+          <button class="btn btn-secondary btn-sm" id="btn-close-lightbox" type="button">关闭</button>
+        </div>
+      </div>
       <img id="lightbox-img" alt="Preview">
     </div>
   </div>

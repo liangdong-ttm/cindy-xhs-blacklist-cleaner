@@ -30,10 +30,87 @@ function createMirrorRunner(mirrorClient, options = {}) {
   const now = options.now || (() => Date.now());
 
   let activeJob = null;
+  let frameSeq = 1;
 
   function pushLog(job, level, message) {
     job.logs.push({ at: new Date(now()).toISOString(), level, message });
-    if (job.logs.length > 250) job.logs.splice(0, job.logs.length - 250);
+    if (job.logs.length > 260) job.logs.splice(0, job.logs.length - 260);
+  }
+
+  function recordCaptureTiming(job, cap) {
+    if (!job || !cap) return;
+    if (typeof cap.captureMs === 'number' || typeof cap.ocrMs === 'number') {
+      const total = Number(cap.captureMs || 0) + Number(cap.ocrMs || 0);
+      job._captureSamples = (job._captureSamples || 0) + 1;
+      job._captureTotalMs = (job._captureTotalMs || 0) + total;
+      job.metrics.avgFrameMs = Math.round(job._captureTotalMs / job._captureSamples);
+      job.metrics.backend = cap.backend || job.metrics.backend || 'sck';
+    }
+    const elapsedSec = Math.max(1, (now() - job._startedMs) / 1000);
+    job.metrics.elapsedSec = Math.round(elapsedSec);
+    job.metrics.rowsPerMin = Math.round((job.stats.listedTotal / elapsedSec) * 60);
+  }
+
+  /**
+   * Grab a lightweight annotated frame from the ALREADY-cached RAM CGImage (<5ms!),
+   * falling back to capture({ includeShot: true }) for mocked clients in unit tests.
+   */
+  async function grabShot(opts = {}) {
+    if (typeof mirrorClient.cropLast === 'function') {
+      const res = await mirrorClient.cropLast({
+        cropRel: opts.cropRel || null,
+        markerRel: opts.markerRel || null,
+        maxWidth: opts.maxWidth || 320,
+        quality: opts.quality || 0.62,
+      });
+      if (res && res.ok && res.screenshotDataUrl) return res.screenshotDataUrl;
+    }
+    const cap = await mirrorClient.capture({
+      ocr: false,
+      includeShot: true,
+      cropRel: opts.cropRel || null,
+      markerRel: opts.markerRel || null,
+      maxWidth: opts.maxWidth || 320,
+      quality: opts.quality || 0.62,
+    });
+    return cap?.screenshotDataUrl || null;
+  }
+
+  function pushAuditFrame(job, frame, targetProofList = null) {
+    if (!job || !frame || !frame.imageDataUrl) return;
+    const entry = {
+      id: `f_${frameSeq++}`,
+      at: new Date(now()).toISOString(),
+      stage: frame.stage || 'view',
+      label: frame.label || '',
+      rowKey: frame.rowKey || null,
+      displayName: frame.displayName || null,
+      tapRel: frame.tapRel || null,
+      imageDataUrl: frame.imageDataUrl,
+    };
+    job.liveFrame = entry;
+    job.auditFrames.push(entry);
+    if (job.auditFrames.length > 140) {
+      job.auditFrames.splice(0, job.auditFrames.length - 140);
+    }
+    if (Array.isArray(targetProofList)) {
+      targetProofList.push({
+        id: entry.id,
+        at: entry.at,
+        stage: entry.stage,
+        label: entry.label,
+        tapRel: entry.tapRel,
+        imageDataUrl: entry.imageDataUrl,
+      });
+    }
+  }
+
+  async function waitTransition(prevHash, timeoutMs = 1800) {
+    if (typeof mirrorClient.waitChange === 'function' && prevHash) {
+      await mirrorClient.waitChange(prevHash, { timeoutMs, pollMs: 60, minDiff: 0.05 });
+    } else {
+      await sleep(260);
+    }
   }
 
   async function inspectScreen(params = {}) {
@@ -64,6 +141,9 @@ function createMirrorRunner(mirrorClient, options = {}) {
 
     return {
       driver: 'iphone_mirror',
+      backend: cap.backend || 'sck',
+      captureMs: cap.captureMs,
+      ocrMs: cap.ocrMs,
       window: cap.window,
       screenSize: { width: cap.imageWidth, height: cap.imageHeight },
       detectedPage,
@@ -84,16 +164,19 @@ function createMirrorRunner(mirrorClient, options = {}) {
     };
   }
 
-  async function waitForPage(predicateFn, params, job, maxWaitMs = 3400) {
-    const stepMs = Math.max(180, Number(params.profilePollMs || 380));
+  async function waitForPage(predicateFn, params, job, maxWaitMs = 3000) {
+    const stepMs = Math.max(100, Number(params.profilePollMs || 180));
     const started = now();
     let lastCap = null;
     let lastMatch = null;
     while (now() - started <= maxWaitMs) {
       if (job && job.stopRequested) return { stopped: true, cap: lastCap, match: lastMatch };
-      const cap = await mirrorClient.capture();
+      const cap = await mirrorClient.capture({ maxWidth: 340 });
       if (!cap.ok) throw new Error(cap.message || cap.error || '截屏失败');
+      recordCaptureTiming(job, cap);
       lastCap = cap;
+      const paused = detectMirrorPaused(cap.lines || []);
+      if (paused.paused) return { stopped: false, paused, cap };
       const risk = detectMirrorRisk(cap.lines || []);
       if (risk.triggered) return { stopped: false, risk, cap };
       const match = predicateFn(cap.lines || []);
@@ -109,27 +192,47 @@ function createMirrorRunner(mirrorClient, options = {}) {
       if (job && job.stopRequested) return { ok: false, stopped: true };
       const cap = await mirrorClient.capture();
       if (!cap.ok) throw new Error(cap.message || cap.error || '截屏失败');
+      recordCaptureTiming(job, cap);
+      const paused = detectMirrorPaused(cap.lines || []);
+      if (paused.paused) return { ok: false, paused };
       const risk = detectMirrorRisk(cap.lines || []);
       if (risk.triggered) return { ok: false, risk };
       const listInfo = parseMirrorBlacklistRows(cap.lines || [], params);
-      if (listInfo.isBlacklistPage) return { ok: true, listInfo };
+      if (listInfo.isBlacklistPage) return { ok: true, listInfo, cap };
       await mirrorClient.pressBack();
-      await sleep(randomBetween(420, 680, rng));
+      await waitTransition(cap.frameHash, 1400);
     }
     const finalCap = await mirrorClient.capture();
     const listInfo = parseMirrorBlacklistRows(finalCap.lines || [], params);
-    if (listInfo.isBlacklistPage) return { ok: true, listInfo };
+    if (listInfo.isBlacklistPage) return { ok: true, listInfo, cap: finalCap };
     return { ok: false, reason: 'FAILED_TO_RETURN_TO_BLACKLIST' };
   }
 
-  async function unblockViaImSwitch(profile, params, job) {
+  async function unblockViaImSwitch(profile, params, job, targetRow, proofShots) {
     if (!profile?.messageButton?.relTap) {
       return { ok: false, reason: 'MESSAGE_BUTTON_NOT_FOUND', message: '详情页未识别到「发私信」按钮' };
+    }
+    const captureScreenshots = params.captureScreenshots !== false;
+    const msgTap = profile.messageButton.relTap;
+
+    // Visual audit: Profile screen with red click crosshair on "发私信"
+    if (captureScreenshots) {
+      const img = await grabShot({ markerRel: [msgTap.x, msgTap.y], maxWidth: 320 });
+      pushAuditFrame(job, {
+        stage: 'tap_message',
+        label: `点击「发私信」(${targetRow.displayName})`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        tapRel: msgTap,
+        imageDataUrl: img,
+      }, proofShots);
     }
 
     // Step 3: Tap "发私信"
     pushLog(job, 'info', '点击详情页「发私信」进入私信页');
-    await mirrorClient.click(profile.messageButton.relTap.x, profile.messageButton.relTap.y);
+    const preChatHash = (await mirrorClient.cropLast?.({ maxWidth: 64 }))?.frameHash || '';
+    await mirrorClient.click(msgTap.x, msgTap.y);
+    await waitTransition(preChatHash, 1600);
 
     const chatWait = await waitForPage(
       (lines) => {
@@ -138,17 +241,33 @@ function createMirrorRunner(mirrorClient, options = {}) {
       },
       params,
       job,
-      3600
+      3200
     );
     if (chatWait.stopped) return { ok: false, stopped: true };
+    if (chatWait.paused) return { ok: false, paused: chatWait.paused };
     if (chatWait.risk) return { ok: false, risk: chatWait.risk };
     if (!chatWait.match?.ready) {
       return { ok: false, reason: 'CHAT_PAGE_NOT_OPENED', message: '未能进入私信聊天页' };
     }
 
+    // Visual audit: Chat screen with red click crosshair on top-right "..."
+    const moreTap = chatWait.match.topRightMoreRel;
+    if (captureScreenshots) {
+      const img = await grabShot({ markerRel: [moreTap.x, moreTap.y], maxWidth: 320 });
+      pushAuditFrame(job, {
+        stage: 'tap_chat_more',
+        label: `私信页点击右上角「...」(${targetRow.displayName})`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        tapRel: moreTap,
+        imageDataUrl: img,
+      }, proofShots);
+    }
+
     // Step 4: Tap top-right "..."
     pushLog(job, 'info', '点击私信页右上角「...」进入聊天设置');
-    await mirrorClient.click(chatWait.match.topRightMoreRel.x, chatWait.match.topRightMoreRel.y);
+    await mirrorClient.click(moreTap.x, moreTap.y);
+    await waitTransition(chatWait.cap?.frameHash, 1600);
 
     const setWait = await waitForPage(
       (lines) => {
@@ -157,16 +276,44 @@ function createMirrorRunner(mirrorClient, options = {}) {
       },
       params,
       job,
-      3600
+      3200
     );
     if (setWait.stopped) return { ok: false, stopped: true };
+    if (setWait.paused) return { ok: false, paused: setWait.paused };
     if (setWait.risk) return { ok: false, risk: setWait.risk };
     if (!setWait.match?.ready) {
       return { ok: false, reason: 'CHAT_SETTINGS_NOT_OPENED', message: '未能进入聊天设置页' };
     }
 
-    // Check switch pixel color (red = ON, grey = OFF) before tapping!
-    const preSample = await mirrorClient.capture({ sampleRel: setWait.match.switchSampleRel });
+    // Check switch pixel color directly from RAM lastImage (zero extra capture!)
+    const switchTap = setWait.match.switchRelTap;
+    let preSample = null;
+    if (typeof mirrorClient.cropLast === 'function') {
+      preSample = await mirrorClient.cropLast({
+        sampleRel: setWait.match.switchSampleRel,
+        markerRel: [switchTap.x, switchTap.y],
+        maxWidth: 320,
+      });
+    } else {
+      preSample = await mirrorClient.capture({
+        sampleRel: setWait.match.switchSampleRel,
+        includeShot: captureScreenshots,
+        markerRel: [switchTap.x, switchTap.y],
+        maxWidth: 320,
+      });
+    }
+
+    if (captureScreenshots && preSample?.screenshotDataUrl) {
+      pushAuditFrame(job, {
+        stage: 'unblock_before',
+        label: `关闭「加入黑名单」开关前 (${targetRow.displayName})`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        tapRel: switchTap,
+        imageDataUrl: preSample.screenshotDataUrl,
+      }, proofShots);
+    }
+
     const isRedOn = preSample?.colorSample?.isRedOn;
     if (preSample?.colorSample?.ok && isRedOn === false) {
       pushLog(job, 'info', '检测到「加入黑名单」开关已为灰色关闭状态，直接返回');
@@ -177,15 +324,30 @@ function createMirrorRunner(mirrorClient, options = {}) {
 
     // Step 5: Tap "加入黑名单" switch to turn OFF
     pushLog(job, 'info', '关闭「加入黑名单」开关（红色 → 灰色）');
-    await mirrorClient.click(setWait.match.switchRelTap.x, setWait.match.switchRelTap.y);
-    await sleep(randomBetween(600, 900, rng));
+    await mirrorClient.click(switchTap.x, switchTap.y);
+    await sleep(randomBetween(450, 700, rng));
 
-    // Verify switch turned grey OR toast "已解除拉黑" appeared
-    const postSample = await mirrorClient.capture({ sampleRel: setWait.match.switchSampleRel });
+    // Verify switch turned grey OR toast "已解除拉黑" appeared + capture AFTER proof screenshot!
+    const postSample = await mirrorClient.capture({
+      sampleRel: setWait.match.switchSampleRel,
+      includeShot: captureScreenshots,
+      maxWidth: 320,
+    });
+    recordCaptureTiming(job, postSample);
     const postSettings = parseMirrorChatSettings(postSample.lines || []);
     const verifiedOff =
       postSettings.unblockedToastVisible ||
       (postSample?.colorSample?.ok && postSample.colorSample.isRedOn === false);
+
+    if (captureScreenshots && postSample?.screenshotDataUrl) {
+      pushAuditFrame(job, {
+        stage: 'unblock_after',
+        label: `已解除拉黑留痕 (${verifiedOff ? '已核验关闭' : '待复核'}) · ${targetRow.displayName}`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        imageDataUrl: postSample.screenshotDataUrl,
+      }, proofShots);
+    }
 
     const backRes = await returnToBlacklist(params, job, 6);
     if (!backRes.ok) return backRes;
@@ -216,20 +378,20 @@ function createMirrorRunner(mirrorClient, options = {}) {
     let scrollCount = 0;
     let consecutiveNoProgress = 0;
     let lastSig = '';
+    let lastLoggedPageSig = '';
     let orderCounter = 0;
 
     pushLog(
       job,
       'info',
       mode === 'delete_selected'
-        ? `[iPhone 镜像] 开始解除勾选的 ${selectedKeys.size} 个已注销账号拉黑（请勿移动鼠标）`
-        : `[iPhone 镜像] 开始只读扫描生成报告（范围：${scanScope === 'fast_named' ? '极速精准' : '全量核验'}，请保持 iPhone 镜像在前台）`
+        ? `[iPhone 镜像 · 高速留痕] 开始解除勾选的 ${selectedKeys.size} 个已注销账号拉黑（请勿移动鼠标）`
+        : `[iPhone 镜像 · 高速留痕] 开始只读扫描生成报告（范围：${scanScope === 'fast_named' ? '极速精准' : '全量核验'}，实时同步画面到控制台）`
     );
 
     try {
-      // Focus iPhone Mirroring window once at start so scroll & clicks land cleanly
       await mirrorClient.focus();
-      await sleep(250);
+      await sleep(160);
 
       while (!job.stopRequested) {
         if (job.stats.checked >= maxInspect) {
@@ -253,6 +415,8 @@ function createMirrorRunner(mirrorClient, options = {}) {
 
         const cap = await mirrorClient.capture();
         if (!cap.ok) throw new Error(cap.message || cap.error || '截屏失败');
+        recordCaptureTiming(job, cap);
+
         const paused = detectMirrorPaused(cap.lines || []);
         if (paused.paused) {
           job.status = 'stopped';
@@ -280,6 +444,17 @@ function createMirrorRunner(mirrorClient, options = {}) {
           job.stopReason = 'EMPTY_OR_END_OF_LIST';
           pushLog(job, 'info', '黑名单为空或已扫描到底部');
           break;
+        }
+
+        const curPageSig = buildSig(listInfo.rows);
+        if (captureScreenshots && curPageSig !== lastLoggedPageSig) {
+          lastLoggedPageSig = curPageSig;
+          const pageShot = await grabShot({ maxWidth: 300, quality: 0.56 });
+          pushAuditFrame(job, {
+            stage: 'blacklist_view',
+            label: `黑名单第 ${scrollCount + 1} 屏（识别 ${listInfo.rows.length} 行）`,
+            imageDataUrl: pageShot,
+          });
         }
 
         let nextRow = null;
@@ -325,7 +500,7 @@ function createMirrorRunner(mirrorClient, options = {}) {
         }
 
         if (!nextRow) {
-          const sig = buildSig(listInfo.rows);
+          const sig = curPageSig;
           if (sig && sig === lastSig) consecutiveNoProgress++;
           else consecutiveNoProgress = 0;
           lastSig = sig;
@@ -337,10 +512,10 @@ function createMirrorRunner(mirrorClient, options = {}) {
             break;
           }
 
-          await mirrorClient.scroll(-30, 14);
+          await mirrorClient.scroll(-34, 13);
           scrollCount++;
           job.stats.scrolls = scrollCount;
-          await sleep(randomBetween(550, 820, rng));
+          await waitTransition(cap.frameHash, 750);
           continue;
         }
 
@@ -348,14 +523,29 @@ function createMirrorRunner(mirrorClient, options = {}) {
         job.stats.listedTotal++;
         job.currentTarget = { rowKey: nextRow.rowKey, displayName: nextRow.displayName };
 
+        const proofShots = [];
         let listRowShot = null;
         if (captureScreenshots) {
-          const rowCap = await mirrorClient.capture({ includeShot: true, cropRel: nextRow.cropRel, maxWidth: 420 });
-          listRowShot = rowCap.screenshotDataUrl || null;
+          // Zero-overhead RAM crops (<5ms each!) from the already-captured frame
+          listRowShot = await grabShot({ cropRel: nextRow.cropRel, maxWidth: 340, quality: 0.65 });
+          const tapFullShot = await grabShot({
+            markerRel: [nextRow.relTap.x, nextRow.relTap.y],
+            maxWidth: 320,
+            quality: 0.62,
+          });
+          pushAuditFrame(job, {
+            stage: 'tap_row',
+            label: `点击黑名单行「${nextRow.displayName}」查看详情`,
+            rowKey: nextRow.rowKey,
+            displayName: nextRow.displayName,
+            tapRel: nextRow.relTap,
+            imageDataUrl: tapFullShot,
+          }, proofShots);
         }
 
         // Tap row to enter profile detail
         await mirrorClient.click(nextRow.relTap.x, nextRow.relTap.y);
+        await waitTransition(cap.frameHash, 1500);
 
         const loaded = await waitForPage(
           (lines) => {
@@ -364,10 +554,16 @@ function createMirrorRunner(mirrorClient, options = {}) {
           },
           params,
           job,
-          Number(params.profileTimeoutMs || 3400)
+          Number(params.profileTimeoutMs || 3000)
         );
 
         if (loaded.stopped) { job.status = 'stopped'; job.stopReason = 'USER_STOPPED'; break; }
+        if (loaded.paused) {
+          job.status = 'stopped';
+          job.stopReason = 'MIRROR_PAUSED';
+          pushLog(job, 'warn', 'iPhone 镜像在加载详情页时暂停连接，已安全停机');
+          break;
+        }
         if (loaded.risk) {
           job.status = 'stopped';
           job.stopReason = 'RISK_CONTROL_DETECTED';
@@ -385,6 +581,7 @@ function createMirrorRunner(mirrorClient, options = {}) {
             verdict: 'LOAD_TIMEOUT',
             reason: 'LOAD_TIMEOUT',
             listScreenshot: listRowShot,
+            proofShots,
             actionTaken: 'skipped',
           });
           await returnToBlacklist(params, job, 4);
@@ -393,14 +590,28 @@ function createMirrorRunner(mirrorClient, options = {}) {
 
         job.stats.checked++;
 
+        // Always capture profile header + full audit frame from RAM (<5ms!) for every checked profile
         let profileShot = null;
-        if (captureScreenshots && (profile.verdict !== 'ACTIVE' || params.screenshotAllProfiles)) {
-          const pCap = await mirrorClient.capture({
-            includeShot: true,
+        if (captureScreenshots) {
+          profileShot = await grabShot({
             cropRel: profile.headerCropRel,
-            maxWidth: 460,
+            maxWidth: 400,
+            quality: 0.66,
           });
-          profileShot = pCap.screenshotDataUrl || null;
+          const fullProfShot = await grabShot({ maxWidth: 320, quality: 0.62 });
+          const verdictLabel =
+            profile.verdict === 'CONFIRMED_DEACTIVATED'
+              ? '确认已注销（双信号）'
+              : profile.verdict === 'SUSPECTED_REVIEW'
+              ? '单信号待核对'
+              : '活跃账号';
+          pushAuditFrame(job, {
+            stage: 'profile_verified',
+            label: `详情核验：${nextRow.displayName} → ${verdictLabel}`,
+            rowKey: nextRow.rowKey,
+            displayName: nextRow.displayName,
+            imageDataUrl: fullProfShot,
+          }, proofShots);
         }
 
         if (profile.verdict === 'CONFIRMED_DEACTIVATED') {
@@ -415,12 +626,18 @@ function createMirrorRunner(mirrorClient, options = {}) {
             signals: profile.signals,
             listScreenshot: listRowShot,
             profileScreenshot: profileShot,
+            proofShots,
             actionTaken: 'pending_review',
           };
 
           if (mode === 'clean' || mode === 'delete_selected') {
-            const res = await unblockViaImSwitch(profile, params, job);
+            const res = await unblockViaImSwitch(profile, params, job, nextRow, proofShots);
             if (!res.ok) {
+              if (res.paused) {
+                job.status = 'stopped';
+                job.stopReason = 'MIRROR_PAUSED';
+                break;
+              }
               if (res.risk) {
                 job.status = 'stopped';
                 job.stopReason = 'RISK_CONTROL_DETECTED';
@@ -430,83 +647,128 @@ function createMirrorRunner(mirrorClient, options = {}) {
               record.error = res.message || res.reason;
               job.stats.errors++;
               job.items.push(record);
+              pushLog(job, 'warn', `解除拉黑失败「${nextRow.displayName}」：${record.error}`);
               await returnToBlacklist(params, job, 6);
               continue;
             }
             record.actionTaken = 'unblocked';
             record.unblockMethod = res.method;
+            record.verifiedOff = res.verifiedOff;
             job.stats.unblocked++;
             job.items.push(record);
-            pushLog(job, 'success', `已解除拉黑：${nextRow.displayName}（双信号确认 + 私信开关关闭）`);
+            pushLog(job, 'success', `已解除拉黑并留痕「${nextRow.displayName}」（已保存 ${proofShots.length} 张全过程截图）`);
             await sleep(randomBetween(minDelayMs, maxDelayMs, rng));
           } else {
             job.items.push(record);
-            pushLog(job, 'success', `[扫描命中] 已注销：${nextRow.displayName}（${profile.signals.matchedNameText} / ${profile.signals.redIdRawText}）`);
-            const backRes = await returnToBlacklist(params, job, 4);
-            if (!backRes.ok) { job.status = 'stopped'; job.stopReason = 'FAILED_TO_RETURN_TO_BLACKLIST'; break; }
-            await sleep(randomBetween(220, 420, rng));
+            pushLog(job, 'success', `[扫描] 确认已注销（双信号）：「${nextRow.displayName}」`);
+            await returnToBlacklist(params, job, 4);
+            await sleep(randomBetween(180, 320, rng));
           }
-        } else if (profile.verdict === 'SUSPECTED_REVIEW') {
+          continue;
+        }
+
+        if (profile.verdict === 'SUSPECTED_REVIEW') {
           job.stats.suspected++;
           job.items.push({
             orderIndex: orderCounter++,
             rowKey: nextRow.rowKey,
             displayName: nextRow.displayName,
+            listLooksDeactivated: nextRow.listLooksDeactivated,
             verdict: 'SUSPECTED_REVIEW',
             reason: profile.reason,
             signals: profile.signals,
             listScreenshot: listRowShot,
             profileScreenshot: profileShot,
-            actionTaken: 'skipped_fail_closed',
+            proofShots,
+            actionTaken: 'needs_review',
           });
-          pushLog(job, 'warn', `单信号疑似（已跳过）：${nextRow.displayName}`);
-          const backRes = await returnToBlacklist(params, job, 4);
-          if (!backRes.ok) { job.status = 'stopped'; job.stopReason = 'FAILED_TO_RETURN_TO_BLACKLIST'; break; }
-          await sleep(randomBetween(220, 400, rng));
-        } else {
-          job.stats.active++;
-          seenActiveKeys.add(nextRow.rowKey);
-          job.newActiveKeys.push(nextRow.rowKey);
-          job.items.push({
-            orderIndex: orderCounter++,
-            rowKey: nextRow.rowKey,
-            displayName: nextRow.displayName,
-            verdict: 'ACTIVE',
-            reason: profile.reason,
-            signals: profile.signals,
-            listScreenshot: listRowShot,
-            profileScreenshot: profileShot,
-            actionTaken: 'kept',
-          });
-          pushLog(job, 'debug', `活跃账号保留：${nextRow.displayName}${profile.signals.redIdValue ? `（小红书号：${profile.signals.redIdValue}）` : ''}`);
-          const backRes = await returnToBlacklist(params, job, 4);
-          if (!backRes.ok) { job.status = 'stopped'; job.stopReason = 'FAILED_TO_RETURN_TO_BLACKLIST'; break; }
-          await sleep(randomBetween(200, 380, rng));
+          pushLog(job, 'warn', `单信号待核对（已保留未删）：「${nextRow.displayName}」(${profile.reason})`);
+          await returnToBlacklist(params, job, 4);
+          await sleep(randomBetween(180, 320, rng));
+          continue;
         }
+
+        job.stats.active++;
+        seenActiveKeys.add(nextRow.rowKey);
+        job.newActiveKeys.push(nextRow.rowKey);
+        job.items.push({
+          orderIndex: orderCounter++,
+          rowKey: nextRow.rowKey,
+          displayName: nextRow.displayName,
+          listLooksDeactivated: nextRow.listLooksDeactivated,
+          verdict: 'ACTIVE',
+          reason: profile.reason,
+          signals: profile.signals,
+          listScreenshot: listRowShot,
+          profileScreenshot: profileShot,
+          proofShots,
+          actionTaken: 'kept',
+        });
+        await returnToBlacklist(params, job, 4);
+        await sleep(randomBetween(160, 280, rng));
       }
 
       if (job.stopRequested && job.status === 'running') {
         job.status = 'stopped';
         job.stopReason = 'USER_STOPPED';
-        pushLog(job, 'info', '已按用户请求安全停止');
+        pushLog(job, 'info', '任务已被用户手动停止');
       }
     } catch (err) {
-      job.status = 'error';
-      job.stopReason = err.code || 'RUNTIME_ERROR';
+      job.status = 'failed';
+      job.stopReason = err.code || 'ERROR';
       job.error = err.message || String(err);
       pushLog(job, 'error', `运行异常：${job.error}`);
     } finally {
-      job.finishedAt = new Date(now()).toISOString();
+      job.items = sortReportItems(job.items);
       job.currentTarget = null;
+      job.finishedAt = new Date(now()).toISOString();
     }
-    return snapshotJob(job);
+  }
+
+  function createJobObject(params) {
+    return {
+      jobId: `mjob_${now()}_${Math.floor(rng() * 1e5)}`,
+      driver: 'iphone_mirror',
+      mode: params.mode || 'scan',
+      scanScope: params.scanScope || 'fast_named',
+      status: 'running',
+      stopRequested: false,
+      stopReason: null,
+      error: null,
+      startedAt: new Date(now()).toISOString(),
+      _startedMs: now(),
+      finishedAt: null,
+      currentTarget: null,
+      stats: {
+        listedTotal: 0,
+        checked: 0,
+        deactivated: 0,
+        unblocked: 0,
+        active: 0,
+        suspected: 0,
+        skippedCached: 0,
+        scrolls: 0,
+        errors: 0,
+      },
+      metrics: {
+        backend: 'sck',
+        avgFrameMs: 0,
+        rowsPerMin: 0,
+        elapsedSec: 0,
+      },
+      liveFrame: null,
+      auditFrames: [],
+      items: [],
+      newActiveKeys: [],
+      logs: [],
+    };
   }
 
   function snapshotJob(job) {
     if (!job) return { status: 'idle', jobId: null };
     return {
       jobId: job.jobId,
-      driver: 'iphone_mirror',
+      driver: job.driver,
       mode: job.mode,
       scanScope: job.scanScope,
       status: job.status,
@@ -516,67 +778,51 @@ function createMirrorRunner(mirrorClient, options = {}) {
       finishedAt: job.finishedAt,
       currentTarget: job.currentTarget,
       stats: { ...job.stats },
-      items: sortReportItems(job.items).slice(0, 400),
-      totalItems: job.items.length,
+      metrics: { ...job.metrics },
+      liveFrame: job.liveFrame,
+      auditFrames: job.auditFrames.slice(-60),
+      items: sortReportItems(job.items),
       newActiveKeys: job.newActiveKeys.slice(),
-      logs: job.logs.slice(-100),
+      logs: job.logs.slice(-120),
     };
   }
 
-  function createJobObject(params) {
-    return {
-      jobId: `mjob_${now()}`,
-      mode: params.mode || 'scan',
-      scanScope: params.scanScope || 'fast_named',
-      status: 'running',
-      stopRequested: false,
-      stopReason: null,
-      error: null,
-      startedAt: new Date(now()).toISOString(),
-      finishedAt: null,
-      currentTarget: null,
-      stats: {
-        listedTotal: 0,
-        checked: 0,
-        deactivated: 0,
-        unblocked: 0,
-        suspected: 0,
-        active: 0,
-        skippedCached: 0,
-        errors: 0,
-        scrolls: 0,
-      },
-      items: [],
-      newActiveKeys: [],
-      logs: [],
-    };
+  function startJob(params = {}) {
+    if (activeJob && activeJob.status === 'running') {
+      throw new Error('已有正在运行的扫描/清理任务，请先停止当前任务');
+    }
+    activeJob = createJobObject(params);
+    runJobLoop(activeJob, params);
+    return snapshotJob(activeJob);
+  }
+
+  async function runBatchSync(params = {}) {
+    if (activeJob && activeJob.status === 'running') {
+      throw new Error('已有正在运行的任务');
+    }
+    activeJob = createJobObject(params);
+    await runJobLoop(activeJob, params);
+    return snapshotJob(activeJob);
+  }
+
+  function getJobStatus() {
+    return snapshotJob(activeJob);
+  }
+
+  function stopJob() {
+    if (activeJob && activeJob.status === 'running') {
+      activeJob.stopRequested = true;
+      pushLog(activeJob, 'warn', '已收到停止指令，将在当前步骤安全收尾...');
+    }
+    return snapshotJob(activeJob);
   }
 
   return {
     inspectScreen,
-    startJob(params = {}) {
-      if (activeJob && activeJob.status === 'running') throw new Error('已有任务正在运行，请先停止');
-      const job = createJobObject(params);
-      activeJob = job;
-      setImmediate(() => { runJobLoop(job, params); });
-      return snapshotJob(job);
-    },
-    async runBatchSync(params = {}) {
-      if (activeJob && activeJob.status === 'running') throw new Error('已有任务正在运行，请先停止');
-      const job = createJobObject(params);
-      activeJob = job;
-      return runJobLoop(job, params);
-    },
-    getJobStatus() {
-      return snapshotJob(activeJob);
-    },
-    stopJob() {
-      if (activeJob && activeJob.status === 'running') {
-        activeJob.stopRequested = true;
-        pushLog(activeJob, 'warn', '收到停止请求，将在当前步骤完成后安全停机...');
-      }
-      return snapshotJob(activeJob);
-    },
+    startJob,
+    runBatchSync,
+    getJobStatus,
+    stopJob,
   };
 }
 

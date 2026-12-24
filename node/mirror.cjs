@@ -1,10 +1,11 @@
 'use strict';
 
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const readline = require('node:readline');
 
 const SWIFT_SRC = path.join(__dirname, 'iphone-mirror.swift');
 
@@ -77,7 +78,6 @@ async function ensureMirrorBinary() {
       compiledBinPath = binPath;
       return binPath;
     } catch {
-      // Fallback to interpreted swift if swiftc unavailable
       compiledBinPath = null;
       return null;
     } finally {
@@ -88,21 +88,26 @@ async function ensureMirrorBinary() {
   return compilePromise;
 }
 
-async function invokeMirrorHelper(args, timeoutMs = 20000) {
-  const bin = await ensureMirrorBinary();
-  const cmd = bin || 'swift';
-  const fullArgs = bin ? args : [SWIFT_SRC, ...args];
-  const { stdout } = await runExec(cmd, fullArgs, timeoutMs);
-  const trimmed = String(stdout || '').trim();
-  const lastLine = trimmed.split(/\r?\n/).filter(Boolean).pop() || '{}';
-  return JSON.parse(lastLine);
+/**
+ * Strip minor Vision OCR trailing punctuation noise (e.g. "黑名单.", "YOYO.", "小羊•")
+ */
+function cleanOcrLabel(text) {
+  return String(text || '')
+    .trim()
+    .replace(/[·•.。,，]+$/g, '')
+    .trim();
 }
 
 function isDeactivatedName(text, extraNames = []) {
-  const t = String(text || '').trim();
-  if (!t) return false;
+  const raw = String(text || '').trim();
+  const cleaned = cleanOcrLabel(raw);
+  if (!raw) return false;
   return [...DEFAULT_DEACTIVATED_NAMES, ...extraNames].some(
-    (kw) => t === kw || t.toLowerCase() === kw.toLowerCase()
+    (kw) =>
+      raw === kw ||
+      cleaned === kw ||
+      raw.toLowerCase() === kw.toLowerCase() ||
+      cleaned.toLowerCase() === kw.toLowerCase()
   );
 }
 
@@ -118,9 +123,10 @@ function detectMirrorRisk(lines) {
 
 function detectMirrorPaused(lines) {
   const texts = (lines || []).map((l) => String(l.text || '').trim()).filter(Boolean);
-  const pausedLine = texts.find((t) =>
-    /^(连接暂停|iPhone\s*正在使用中|无法连接到\s*iPhone|Connection Paused|iPhone in Use)$/i.test(t) ||
-    /(连接暂停|iPhone\s*正在使用中|Connection Paused|iPhone in Use)/i.test(t)
+  const pausedLine = texts.find(
+    (t) =>
+      /^(连接暂停|iPhone\s*正在使用中|无法连接到\s*iPhone|Connection Paused|iPhone in Use)$/i.test(t) ||
+      /(连接暂停|iPhone\s*正在使用中|Connection Paused|iPhone in Use)/i.test(t)
   );
   if (pausedLine) {
     return { paused: true, matchedText: pausedLine };
@@ -130,10 +136,6 @@ function detectMirrorPaused(lines) {
 
 /**
  * Parse Blacklist list rows from Vision OCR lines on iPhone Mirroring screen.
- * Observed geometry on iPhone Mirroring (346x760):
- * - Status bar: relY < 0.095
- * - Header "黑名单": relY ~ 0.11..0.145
- * - User rows: relY 0.16..0.95, nickname starts around relX 0.18..0.85
  */
 function parseMirrorBlacklistRows(lines, options = {}) {
   const extraNames = options.extraDeactivatedKeywords || [];
@@ -142,7 +144,7 @@ function parseMirrorBlacklistRows(lines, options = {}) {
   let isEmptyList = false;
 
   for (const l of lines || []) {
-    const t = String(l.text || '').trim();
+    const t = cleanOcrLabel(l.text);
     if (l.relCy < 0.18 && /^(黑名单|黑名单管理|已拉黑|Blocked|Blacklist)$/i.test(t)) {
       hasBlacklistHeader = true;
       if (l.relBottom > headerRelBottom) headerRelBottom = l.relBottom + 0.01;
@@ -152,12 +154,11 @@ function parseMirrorBlacklistRows(lines, options = {}) {
     }
   }
 
-  const hasChatSettingsCue = (lines || []).some((l) => /^(加入黑名单|清空聊天记录)$/.test(String(l.text || '').trim()));
+  const hasChatSettingsCue = (lines || []).some((l) => /^(加入黑名单|清空聊天记录)$/.test(cleanOcrLabel(l.text)));
   if (hasChatSettingsCue && !hasBlacklistHeader) {
     return { isBlacklistPage: false, hasBlacklistHeader: false, isEmptyList: false, rows: [] };
   }
 
-  // Group OCR lines inside the list body (below header, above home indicator) into horizontal rows
   const bodyLines = (lines || []).filter(
     (l) =>
       l.relCy >= headerRelBottom &&
@@ -190,7 +191,7 @@ function parseMirrorBlacklistRows(lines, options = {}) {
 
   const nameCounts = new Map();
   const rows = grouped.map((g, idx) => {
-    const displayName = g.text;
+    const displayName = cleanOcrLabel(g.text) || g.text;
     const dup = nameCounts.get(displayName) || 0;
     nameCounts.set(displayName, dup + 1);
     const rowKey = crypto.createHash('sha1').update(`${displayName}#${dup}`).digest('hex').slice(0, 12);
@@ -237,7 +238,7 @@ function parseMirrorProfileDetail(lines, options = {}) {
   for (const l of topLines) {
     if (isDeactivatedName(l.text, extraNames)) {
       nameDeactivated = true;
-      matchedNameText = l.text;
+      matchedNameText = cleanOcrLabel(l.text) || l.text;
       break;
     }
   }
@@ -253,16 +254,16 @@ function parseMirrorProfileDetail(lines, options = {}) {
     if (m) {
       redIdFound = true;
       redIdRawText = l.text;
-      const val = (m[1] || '').trim().replace(/\s*[a□口]$/i, '').trim();
+      const val = String(m[1] || '').trim();
       if (val) {
         redIdValue = val;
-        if (RED_ID_NULL_VALUE_RE.test(val) || /\(null\)/i.test(l.text)) {
+        if (RED_ID_NULL_VALUE_RE.test(val) || /\(null\)/i.test(val)) {
           redIdNull = true;
         }
-      } else {
-        const sib = topLines.find((o, idx) => idx !== i && Math.abs(o.relCy - l.relCy) < 0.025 && o.relLeft >= l.relLeft);
-        if (sib) {
-          redIdValue = sib.text.trim();
+      } else if (topLines[i + 1]) {
+        const sib = topLines[i + 1];
+        if (Math.abs(sib.relCy - l.relCy) < 0.03) {
+          redIdValue = String(sib.text || '').trim();
           redIdRawText = `${l.text} ${sib.text}`;
           if (RED_ID_NULL_VALUE_RE.test(redIdValue)) redIdNull = true;
         }
@@ -283,8 +284,8 @@ function parseMirrorProfileDetail(lines, options = {}) {
 
   const hasRealRedId = Boolean(redIdFound && !redIdNull && redIdValue && /[0-9a-zA-Z]{4,}/.test(redIdValue));
 
-  const msgLine = (lines || []).find((l) => /^(发私信|私信|发消息|Message)$/i.test(String(l.text || '').trim()));
-  const messageButton = msgLine ? { label: msgLine.text, relTap: { x: msgLine.relCx, y: msgLine.relCy } } : null;
+  const msgLine = (lines || []).find((l) => /^(发私信|私信|发消息|Message)$/i.test(cleanOcrLabel(l.text)));
+  const messageButton = msgLine ? { label: cleanOcrLabel(msgLine.text), relTap: { x: msgLine.relCx, y: msgLine.relCy } } : null;
 
   const hasProfileCues =
     redIdFound ||
@@ -331,8 +332,8 @@ function parseMirrorChatPage(lines) {
 }
 
 function parseMirrorChatSettings(lines) {
-  const blacklistLine = (lines || []).find((l) => /^(加入黑名单|移出黑名单|Add to Blacklist)$/i.test(String(l.text || '').trim()));
-  const hasClearOrReport = (lines || []).some((l) => /^(清空聊天记录|举报)$/.test(String(l.text || '').trim()));
+  const blacklistLine = (lines || []).find((l) => /^(加入黑名单|移出黑名单|Add to Blacklist)$/i.test(cleanOcrLabel(l.text)));
+  const hasClearOrReport = (lines || []).some((l) => /^(清空聊天记录|举报)$/.test(cleanOcrLabel(l.text)));
   const unblockedToastVisible = (lines || []).some((l) => /已解除拉黑|已移出黑名单|已取消拉黑/.test(String(l.text || '')));
 
   if (!blacklistLine || !hasClearOrReport) {
@@ -348,37 +349,172 @@ function parseMirrorChatSettings(lines) {
   };
 }
 
+/**
+ * Persistent Swift daemon client (keeps ScreenCaptureKit filter, Vision Neural Engine,
+ * and last CGImage warm in RAM -> ~113ms capture+OCR, <5ms crop_last!).
+ */
 function createMirrorClient() {
+  let daemonProc = null;
+  let daemonRl = null;
+  let nextReqId = 1;
+  const pending = new Map();
+  let queue = Promise.resolve();
+
+  function failAllPending(reason) {
+    for (const [, p] of pending.entries()) {
+      clearTimeout(p.timer);
+      p.reject(new Error(reason));
+    }
+    pending.clear();
+  }
+
+  async function ensureDaemon() {
+    if (daemonProc && !daemonProc.killed && daemonProc.exitCode === null) {
+      return daemonProc;
+    }
+    const bin = await ensureMirrorBinary();
+    const cmd = bin || 'swift';
+    const args = bin ? ['daemon'] : [SWIFT_SRC, 'daemon'];
+    const proc = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    daemonProc = proc;
+
+    let stderrBuf = '';
+    proc.stderr.on('data', (chunk) => {
+      stderrBuf += chunk.toString();
+      if (stderrBuf.length > 4000) stderrBuf = stderrBuf.slice(-4000);
+    });
+
+    daemonRl = readline.createInterface({ input: proc.stdout });
+    daemonRl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      const id = msg.id;
+      const entry = pending.get(id);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.resolve(msg);
+    });
+
+    proc.on('exit', (code) => {
+      if (daemonProc === proc) {
+        daemonProc = null;
+        daemonRl = null;
+      }
+      failAllPending(`iPhone 镜像后台进程退出 (code=${code})${stderrBuf ? ': ' + stderrBuf.trim().slice(-200) : ''}`);
+    });
+
+    proc.on('error', (err) => {
+      if (daemonProc === proc) {
+        daemonProc = null;
+        daemonRl = null;
+      }
+      failAllPending(err.message || String(err));
+    });
+
+    return proc;
+  }
+
+  function sendDaemonCmd(payload, timeoutMs = 15000) {
+    // Serialize calls cleanly on the single daemon stdin/stdout stream
+    const run = async () => {
+      const proc = await ensureDaemon();
+      const id = nextReqId++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`iPhone 镜像命令超时 (${payload.cmd})`));
+        }, timeoutMs);
+        pending.set(id, { resolve, reject, timer });
+        proc.stdin.write(JSON.stringify({ ...payload, id }) + '\n');
+      });
+    };
+    const next = queue.then(run, run);
+    queue = next.catch(() => {});
+    return next;
+  }
+
+  function dispose() {
+    if (daemonProc && !daemonProc.killed) {
+      try { daemonProc.kill(); } catch {}
+    }
+    daemonProc = null;
+    daemonRl = null;
+  }
+
+  process.once('exit', dispose);
+
   return {
     async status() {
-      return invokeMirrorHelper(['status'], 15000);
+      return sendDaemonCmd({ cmd: 'status' }, 15000);
     },
     async capture(opts = {}) {
-      const args = ['capture'];
-      if (opts.includeShot) args.push('--shot');
-      if (opts.cropRel) args.push('--crop', opts.cropRel.map((n) => n.toFixed(4)).join(','));
-      if (opts.sampleRel) args.push('--sample', opts.sampleRel.map((n) => n.toFixed(4)).join(','));
-      if (opts.maxWidth) args.push('--max-width', String(opts.maxWidth));
-      return invokeMirrorHelper(args, 20000);
+      return sendDaemonCmd(
+        {
+          cmd: 'capture',
+          ocr: opts.ocr !== false,
+          langCorr: Boolean(opts.langCorr),
+          shot: Boolean(opts.includeShot),
+          cropRel: opts.cropRel || null,
+          markerRel: opts.markerRel || null,
+          sampleRel: opts.sampleRel || null,
+          maxWidth: opts.maxWidth || 380,
+          quality: opts.quality || 0.64,
+          scale: opts.scale || 2.0,
+        },
+        20000
+      );
+    },
+    async cropLast(opts = {}) {
+      return sendDaemonCmd(
+        {
+          cmd: 'crop_last',
+          cropRel: opts.cropRel || null,
+          markerRel: opts.markerRel || null,
+          sampleRel: opts.sampleRel || null,
+          maxWidth: opts.maxWidth || 380,
+          quality: opts.quality || 0.64,
+        },
+        8000
+      );
+    },
+    async waitChange(prevHash, opts = {}) {
+      return sendDaemonCmd(
+        {
+          cmd: 'wait_change',
+          prevHash: prevHash || '',
+          timeoutMs: opts.timeoutMs || 2200,
+          pollMs: opts.pollMs || 65,
+          minDiff: opts.minDiff || 0.055,
+        },
+        (opts.timeoutMs || 2200) + 4000
+      );
     },
     async focus() {
-      return invokeMirrorHelper(['focus'], 10000);
+      return sendDaemonCmd({ cmd: 'focus' }, 10000);
     },
     async click(relX, relY) {
-      return invokeMirrorHelper(['click', Number(relX).toFixed(4), Number(relY).toFixed(4)], 10000);
+      return sendDaemonCmd({ cmd: 'click', relX: Number(relX), relY: Number(relY) }, 10000);
     },
-    async scroll(deltaPerStep = -30, steps = 14) {
-      return invokeMirrorHelper(['scroll', String(Math.round(deltaPerStep)), String(Math.round(steps))], 10000);
+    async scroll(deltaPerStep = -32, steps = 14) {
+      return sendDaemonCmd({ cmd: 'scroll', delta: Math.round(deltaPerStep), steps: Math.round(steps) }, 10000);
     },
     async pressBack() {
-      // Proven top-left iOS back arrow coordinate on iPhone Mirroring window
       return this.click(0.075, 0.122);
     },
+    dispose,
   };
 }
 
 module.exports = {
   createMirrorClient,
+  cleanOcrLabel,
   detectMirrorRisk,
   detectMirrorPaused,
   parseMirrorBlacklistRows,

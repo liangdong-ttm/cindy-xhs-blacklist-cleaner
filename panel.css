@@ -310,9 +310,198 @@ body {
 
 .stat-label { font-size: 11.5px; color: var(--text-secondary, #666); }
 .stat-value { margin-top: 3px; font-size: 19px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.stat-value-sm { font-size: 14px; line-height: 1.4; padding-top: 4px; }
 .stat-ok .stat-value { color: #16a34a; }
 .stat-accent .stat-value { color: #e02442; }
 .stat-warn .stat-value { color: #d97706; }
+
+.audit-layout {
+  display: grid;
+  grid-template-columns: 204px minmax(0, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+
+@media (max-width: 760px) {
+  .audit-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.live-monitor {
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.22));
+  border-radius: 12px;
+  padding: 10px;
+  background: rgba(128, 128, 128, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.live-monitor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.live-monitor-body {
+  height: 256px;
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 6px;
+}
+
+.live-monitor-body img {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 6px;
+  cursor: zoom-in;
+  display: block;
+}
+
+.live-placeholder {
+  font-size: 11.5px;
+  color: var(--text-secondary, #777);
+  text-align: center;
+  padding: 10px;
+  line-height: 1.5;
+}
+
+.live-caption {
+  font-size: 11.5px;
+  color: var(--text-secondary, #666);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.audit-strip-wrap {
+  min-width: 0;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.18));
+  border-radius: 12px;
+  background: rgba(128, 128, 128, 0.04);
+  padding: 10px;
+  overflow-x: auto;
+  display: flex;
+  align-items: stretch;
+}
+
+.audit-strip {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+  min-height: 292px;
+}
+
+.audit-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-width: 320px;
+  padding: 20px;
+  text-align: center;
+  color: var(--text-secondary, #777);
+  font-size: 12px;
+}
+
+.audit-frame-card {
+  flex: 0 0 132px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.22));
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: zoom-in;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.audit-frame-card:hover {
+  transform: translateY(-2px);
+  border-color: #e02442;
+}
+
+.audit-frame-card img {
+  width: 100%;
+  height: 210px;
+  object-fit: contain;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.04);
+  display: block;
+}
+
+.audit-frame-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.audit-frame-label {
+  font-size: 11px;
+  color: var(--text-primary, #222);
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.stage-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.stage-blacklist_view { background: rgba(37, 99, 235, 0.14); color: #2563eb; }
+.stage-tap_row, .stage-tap_message, .stage-tap_chat_more { background: rgba(217, 119, 6, 0.16); color: #b45309; }
+.stage-profile_verified { background: rgba(124, 58, 237, 0.14); color: #7c3aed; }
+.stage-unblock_before { background: rgba(234, 88, 12, 0.16); color: #c2410c; }
+.stage-unblock_after { background: rgba(22, 163, 74, 0.16); color: #15803d; }
+
+.proof-mini-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+
+.proof-mini-thumb {
+  width: 28px;
+  height: 46px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.3));
+  cursor: zoom-in;
+}
+
+.lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+  color: #ffffff;
+}
+
+.lightbox-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.lightbox-controls {
+  display: flex;
+  gap: 6px;
+}
 
 .hidden { display: none !important; }
 

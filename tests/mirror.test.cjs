@@ -24,12 +24,12 @@ function line(text, x, y, w = 0.25, h = 0.035) {
   };
 }
 
-test('parseMirrorBlacklistRows identifies blacklist header and rows', () => {
+test('parseMirrorBlacklistRows identifies blacklist header (including trailing OCR dot) and rows', () => {
   const lines = [
     line('22:08', 0.1, 0.03, 0.1, 0.025),
-    line('黑名单', 0.42, 0.105, 0.16, 0.03),
-    line('用户已注销', 0.22, 0.18, 0.28, 0.03),
-    line('魔镜', 0.22, 0.27, 0.12, 0.03),
+    line('黑名单.', 0.42, 0.105, 0.16, 0.03),
+    line('用户已注销·', 0.22, 0.18, 0.28, 0.03),
+    line('魔镜.', 0.22, 0.27, 0.12, 0.03),
     line('小红书普通用户', 0.22, 0.36, 0.32, 0.03),
   ];
 
@@ -218,7 +218,11 @@ test('createMirrorRunner executes scan report (sorted deactivated first) then 5-
   assert.equal(scanJob.items[0].displayName, '用户已注销');
   assert.ok(scanJob.items[0].listScreenshot);
   assert.ok(scanJob.items[0].profileScreenshot);
+  assert.ok(scanJob.items[0].proofShots.length >= 2);
+  assert.ok(scanJob.auditFrames.length >= 3);
+  assert.ok(scanJob.liveFrame?.imageDataUrl);
   assert.equal(scanJob.items[1].verdict, 'ACTIVE');
+  assert.ok(scanJob.items[1].profileScreenshot);
 
   // Phase 2: Delete only the user-selected deactivated account
   const target = scanJob.items[0];
@@ -239,6 +243,13 @@ test('createMirrorRunner executes scan report (sorted deactivated first) then 5-
   const unblockedItem = delJob.items.find((i) => i.actionTaken === 'unblocked');
   assert.ok(unblockedItem);
   assert.equal(unblockedItem.unblockMethod, 'iphone_mirror_im_switch');
+  const stages = unblockedItem.proofShots.map((p) => p.stage);
+  assert.ok(stages.includes('tap_row'));
+  assert.ok(stages.includes('profile_verified'));
+  assert.ok(stages.includes('tap_message'));
+  assert.ok(stages.includes('tap_chat_more'));
+  assert.ok(stages.includes('unblock_before'));
+  assert.ok(stages.includes('unblock_after'));
 });
 
 test('createMirrorRunner stops immediately on risk control captcha', async () => {
