@@ -1,34 +1,42 @@
 {
   "name": "XHS Blacklist Cleaner",
-  "description": "Scan Xiaohongshu blocked accounts on Android, verify deactivated profiles with screenshot evidence, and unblock selected accounts via chat settings.",
-  "whenToUse": "When the user wants to clean up their Xiaohongshu blacklist, generate a visual report of deactivated blocked accounts, or unblock cancelled users",
+  "description": "Dual-engine (macOS iPhone Mirroring + Android ADB) Xiaohongshu blacklist cleaner: verify deactivated profiles with screenshot evidence and unblock selected accounts via chat settings.",
+  "whenToUse": "When the user wants to clean up their Xiaohongshu blacklist via iPhone Mirroring or Android ADB, generate a visual report of deactivated accounts, or unblock cancelled users",
   "panel": {
     "title": "XHS Blacklist Cleaner"
   },
   "tools": {
     "xhs_blacklist_device_status": {
-      "description": "Check local adb availability, connected Android devices/emulators, and whether Xiaohongshu is in the foreground.",
+      "description": "Check macOS iPhone Mirroring window & Screen Recording/Accessibility permissions, or check local adb and connected Android devices/emulators.",
       "parameters": {
+        "/properties/driver": {
+          "title": "Control driver",
+          "description": "Optional. auto prefers open iPhone Mirroring on macOS then falls back to adb; or explicitly pick iphone_mirror or adb."
+        },
         "/properties/adbPath": {
           "title": "Custom adb path",
-          "description": "Optional. Leave blank to auto-detect Cindy-managed adb, Android SDK, or PATH."
+          "description": "Optional (Android ADB only). Leave blank to auto-detect Cindy-managed adb, Android SDK, or PATH."
         },
         "/properties/serial": {
           "title": "Device serial",
-          "description": "Optional target Android device serial."
+          "description": "Optional (Android ADB only) target Android device serial."
         }
       }
     },
     "xhs_blacklist_inspect_screen": {
-      "description": "Read-only inspection of the current Android UI tree to identify blacklist list, profile detail, chat, or chat settings screens.",
+      "description": "Read-only inspection of the current phone screen (iPhone Mirroring Vision OCR or Android UI tree) to identify blacklist list, profile detail, chat, or chat settings screens.",
       "parameters": {
+        "/properties/driver": {
+          "title": "Control driver",
+          "description": "Optional. auto, iphone_mirror, or adb."
+        },
         "/properties/adbPath": {
           "title": "Custom adb path",
-          "description": "Optional."
+          "description": "Optional (Android ADB only)."
         },
         "/properties/serial": {
           "title": "Device serial",
-          "description": "Optional."
+          "description": "Optional (Android ADB only)."
         },
         "/properties/strictDualSignal": {
           "title": "Strict dual-signal verification",
@@ -36,13 +44,17 @@
         },
         "/properties/includeXml": {
           "title": "Include raw XML",
-          "description": "Optional debugging flag to include raw uiautomator XML."
+          "description": "Optional (Android ADB only) debugging flag to include raw uiautomator XML."
         }
       }
     },
     "xhs_blacklist_run_batch": {
       "description": "Run a bounded read-only scan or safe unblock batch (via Message -> Chat Settings -> Blacklist switch OFF) on Xiaohongshu.",
       "parameters": {
+        "/properties/driver": {
+          "title": "Control driver",
+          "description": "Optional. auto, iphone_mirror, or adb."
+        },
         "/properties/mode": {
           "title": "Run mode",
           "description": "scan builds a verification list without unblocking; clean unblocks dual-signal confirmed deactivated users."
@@ -65,11 +77,11 @@
         },
         "/properties/serial": {
           "title": "Device serial",
-          "description": "Optional target device serial."
+          "description": "Optional (Android ADB only) target device serial."
         },
         "/properties/adbPath": {
           "title": "Custom adb path",
-          "description": "Optional."
+          "description": "Optional (Android ADB only)."
         }
       }
     }

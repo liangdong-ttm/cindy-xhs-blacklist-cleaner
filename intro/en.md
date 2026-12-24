@@ -1,21 +1,22 @@
-# XHS Blacklist Cleaner
+# XHS Blacklist Cleaner (v1.2.0)
 
-Help free up slots when your Xiaohongshu blacklist approaches the 1,500-user limit by finding and unblocking deactivated accounts.
+Dual-engine (**macOS iPhone Mirroring** + **Android ADB**) workbench to find and safely unblock deactivated accounts when your Xiaohongshu blacklist approaches the 1,500-user limit.
 
-## Accuracy-First Dual-Signal Verification
+## Dual-Engine Support
 
-Xiaohongshu's blacklist list does not show whether a blocked user has deactivated their account—you must open each user's profile page.
+- **macOS + iPhone Mirroring**: Uses native Apple Vision OCR, `screencapture`, CoreGraphics continuous trackpad scrolling, and RGB toggle color verification—no cable, no jailbreak, no third-party dependencies.
+- **Android / Emulator (ADB)**: Zero-dependency Node worker driving `adb` directly (auto-detecting Cindy-managed `adb`, Android SDK, or `PATH`).
 
-To prevent accidental unblocking of active users (including spoofed nicknames), strict dual-signal mode is enabled by default and requires **both**:
-1. Profile name equals **`用户已注销`** (deactivated user);
-2. Red ID displays **`小红书号：(null)`**.
+## Accuracy-First Dual-Signal Verification & 5-Step Unblock Flow
 
-Any single-signal ambiguity is marked for manual review (fail-closed) and never unblocked automatically.
+Because deactivated profiles do not show an "Unblock" option in the top-right `...` menu, the plugin follows Xiaohongshu's real working path:
+
+1. Scan the blacklist list and capture list-row evidence screenshots.
+2. Open the profile and require **both** **`用户已注销`** AND **`小红书号：(null)`** (fail-closed on single-signal matches to block spoofed nicknames).
+3. Tap **发私信** (Message) → tap top-right **`...`** → toggle **加入黑名单** OFF (red → grey) and return cleanly to the blacklist.
 
 ## Quick Start
 
-1. Connect an Android device with USB debugging enabled (or start an Android emulator).
-2. Open Xiaohongshu and navigate to **Me → Settings → Privacy → Blacklist**.
-3. Open this plugin's workbench via **Use** in Cindy's Plugins page.
-4. Click **Inspect Screen** to verify row detection, then run **Dry-Run** on 10–20 users first.
-5. Switch to **Verify & Unblock** for slow batched cleanup. Previously verified active users are cached locally so 1,500-user cleanup can resume across sessions.
+1. Open macOS **iPhone Mirroring** (grant Screen Recording & Accessibility) or connect an Android device/emulator.
+2. Navigate Xiaohongshu to **Me → Settings → Privacy → Blacklist**.
+3. Open this plugin's console tab, click **1. Scan & Build Report (Read-Only)** to review sorted deactivated accounts with screenshots, then check targets and run **2. Delete Selected**.

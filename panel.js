@@ -22,7 +22,8 @@
       '1. Scan your blacklist, open profiles to verify "用户已注销" + "小红书号：(null)", capture screenshots, and sort deactivated users to the top. 2. Review & check entries, then unblock automatically via Message → ... → Blacklist Switch OFF.',
     'btn-refresh-device': 'Refresh Device',
     'btn-inspect': 'Inspect Screen',
-    't-device-card': 'Step 1: Connect Android Device / Emulator',
+    't-device-card': 'Step 1: Connect Device (iPhone Mirroring / Android)',
+    't-label-driver': 'Control Driver',
     't-label-device': 'Target Device',
     't-label-adb': 'Custom adb Path (optional)',
     't-config-card': 'Step 2: Scan Strategy & Rate Limits',
@@ -142,12 +143,31 @@
       : `共 ${reportItems.length} 条 · 已勾选 ${count} 条`;
   }
 
+  function updateDriverUi() {
+    const driver = $('select-driver').value;
+    const isMirror = driver === 'iphone_mirror';
+    $('adb-fields').classList.toggle('hidden', isMirror);
+    const hint = $('t-prep-hint');
+    if (isMirror) {
+      hint.innerHTML = isEn
+        ? 'Open macOS <strong>iPhone Mirroring</strong>, navigate to Xiaohongshu <strong>Me → Settings → Privacy → Blacklist</strong>, keep the window visible, and grant Screen Recording + Accessibility permissions.'
+        : '请先在 Mac 打开系统自带的「iPhone 镜像」并进入小红书 <strong>我 → 设置 → 隐私设置 → 黑名单</strong>，保持窗口可见且授予「屏幕录制」与「辅助功能」权限。';
+    } else {
+      hint.innerHTML = isEn
+        ? 'Open Xiaohongshu <strong>Me → Settings → Privacy → Blacklist</strong> on Android. Xiaomi/Redmi devices also require "USB Debugging (Security Settings)" to allow simulated taps.'
+        : '先在小红书进入 <strong>我 → 设置 → 隐私设置 → 黑名单</strong>。小米/红米手机需在开发者选项中开启「USB 调试（安全设置）」，否则仅可读取无法模拟点击（亦可用电脑安卓模拟器）。';
+    }
+  }
+
   async function loadConfig() {
     try {
       const res = await fetch('/kv');
       if (!res.ok) return;
       const cfg = await res.json();
       if (!cfg || typeof cfg !== 'object') return;
+      if (cfg.driver === 'iphone_mirror' || cfg.driver === 'adb') {
+        $('select-driver').value = cfg.driver;
+      }
       if (cfg.adbPath) $('input-adb-path').value = cfg.adbPath;
       if (cfg.scanScope) $('select-scope').value = cfg.scanScope;
       if (cfg.maxInspect) $('input-max-inspect').value = String(cfg.maxInspect);
@@ -159,11 +179,13 @@
       if (typeof cfg.skipCachedActive === 'boolean') $('chk-skip-cached').checked = cfg.skipCachedActive;
       if (Array.isArray(cfg.cachedActiveKeys)) cachedActiveKeys = cfg.cachedActiveKeys.slice(0, 1800);
       updateCacheBadge();
+      updateDriverUi();
     } catch {}
   }
 
   function readFormConfig() {
     return {
+      driver: $('select-driver').value || 'iphone_mirror',
       adbPath: $('input-adb-path').value.trim(),
       serial: $('select-device').value,
       scanScope: $('select-scope').value,
@@ -212,7 +234,41 @@
     setStatusPill('warn', isEn ? 'Checking...' : '检测中...');
     try {
       const cfg = readFormConfig();
-      const info = await rpc('adb/status', { adbPath: cfg.adbPath, serial: cfg.serial });
+      const info = await rpc('driver/status', {
+        driver: cfg.driver,
+        adbPath: cfg.adbPath,
+        serial: cfg.serial,
+      }, 60000);
+
+      if (cfg.driver === 'iphone_mirror') {
+        const m = info.mirror || {};
+        if (m.unsupportedPlatform) {
+          setStatusPill('err', isEn ? 'macOS only' : '仅限 macOS');
+          $('device-meta').textContent = m.message || (isEn ? 'iPhone Mirroring requires macOS 15+.' : 'iPhone 镜像模式仅支持 macOS 15+，请切换到 Android ADB 模式。');
+          return;
+        }
+        if (!m.found) {
+          setStatusPill('warn', isEn ? 'Window not found' : '未打开镜像');
+          $('device-meta').textContent = isEn
+            ? 'iPhone Mirroring window not found. Open iPhone Mirroring on your Mac and keep it visible.'
+            : '未检测到打开的「iPhone 镜像」窗口。请先在 Mac 打开并解锁 iPhone 镜像（勿最小化）。';
+          return;
+        }
+        const srOk = m.screenRecordingGranted !== false;
+        const axOk = m.accessibilityGranted !== false;
+        const w = m.window || {};
+        const permStr = isEn
+          ? `ScreenRec:${srOk ? 'OK' : 'NO'} · Accessibility:${axOk ? 'OK' : 'NO'}`
+          : `屏幕录制:${srOk ? '已授权' : '未授权'} · 辅助功能:${axOk ? '已授权' : '未授权'}`;
+        if (!srOk || !axOk) {
+          setStatusPill('warn', isEn ? 'Permission needed' : '缺少权限');
+        } else {
+          setStatusPill('ok', isEn ? 'Mirror Ready' : '镜像已就绪');
+        }
+        $('device-meta').textContent = `${w.owner || 'iPhone镜像'} (${Math.round(w.width || 0)}×${Math.round(w.height || 0)}, wid=${w.id || '-'}) · ${permStr}`;
+        return;
+      }
+
       const select = $('select-device');
       const prev = select.value;
       select.innerHTML = '';
@@ -257,23 +313,26 @@
     try {
       const cfg = readFormConfig();
       const data = await rpc('blacklist/inspect_screen', {
+        driver: cfg.driver,
         adbPath: cfg.adbPath,
         serial: cfg.serial,
         includeScreenshot: true,
         strictDualSignal: cfg.strictDualSignal,
-      }, 45000);
+      }, 60000);
 
       $('inspect-card').classList.remove('hidden');
       const summary = {
+        driver: data.driver || cfg.driver,
         detectedPage: data.detectedPage,
         foreground: data.foreground,
+        window: data.window,
         screenSize: data.screenSize,
         risk: data.risk,
         blacklistRows: (data.blacklist?.rows || []).map((r) => ({
           index: r.index,
           displayName: r.displayName,
           listLooksDeactivated: r.listLooksDeactivated,
-          profileTapPoint: r.profileTapPoint,
+          profileTapPoint: r.profileTapPoint || r.relTap,
         })),
         profile: data.profile?.pageType === 'profile_detail' ? {
           verdict: data.profile.verdict,
@@ -287,7 +346,7 @@
       const container = $('inspect-summary');
       container.innerHTML = '';
       const heading = document.createElement('div');
-      heading.textContent = `识别页面：${data.detectedPage} · 黑名单行：${data.blacklist?.rowCount || 0} 条`;
+      heading.textContent = `引擎：${data.driver || cfg.driver} · 识别页面：${data.detectedPage} · 黑名单行：${data.blacklist?.rowCount || 0} 条`;
       const pre = document.createElement('pre');
       pre.textContent = JSON.stringify(summary, null, 2);
       container.append(heading, pre);
@@ -622,6 +681,11 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  $('select-driver').addEventListener('change', async () => {
+    updateDriverUi();
+    await persistConfig();
+    await refreshDevices();
+  });
   $('btn-refresh-device').addEventListener('click', refreshDevices);
   $('btn-inspect').addEventListener('click', inspectScreen);
   $('btn-close-inspect').addEventListener('click', () => $('inspect-card').classList.add('hidden'));
@@ -665,6 +729,7 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
   (async function init() {
     await detectHostLocale();
     await loadConfig();
+    updateDriverUi();
     await refreshDevices();
     try {
       const res = await rpc('blacklist/job_status', {}, 10000);

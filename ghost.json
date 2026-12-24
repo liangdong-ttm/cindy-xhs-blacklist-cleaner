@@ -3,12 +3,12 @@
   "minCindyVersion": "0.1.200",
   "id": "xhs-blacklist-cleaner",
   "name": "小红书黑名单清理",
-  "version": "1.1.0",
-  "releaseNotes": "按小红书真实界面适配完整 5 步清理链路（黑名单行 → 详情页双信号核验 → 发私信 → 右上角更多 → 关闭「加入黑名单」开关）；新增列表与详情页截图证据采集、已注销置顶排序审核表、勾选确认后再删除以及独立 HTML 报告导出；新增小米/OPPO/vivo 模拟点击权限检测提示。",
+  "version": "1.2.0",
+  "releaseNotes": "新增 macOS + iPhone 镜像原生驱动引擎（Apple Vision 中文 OCR + CoreGraphics 连续触控板滚动 + 开关像素色值校验），无需数据线或安卓手机即可直接在 Mac 上扫描与清理 iPhone 小红书黑名单；控制台新增双引擎切换（iPhone 镜像 / Android ADB）与权限状态检测。",
   "entry": "main.js",
   "icon": "assets/icon.png",
-  "description": "扫描小红书 App 黑名单并核验已注销账号，生成带截图证据的置顶报告，勾选确认后通过私信设置开关安全解除拉黑。",
-  "whenToUse": "用户想清理小红书黑名单、找出黑名单中已注销账号、导出黑名单状态报告或批量取消拉黑失效账号时使用",
+  "description": "支持 macOS iPhone 镜像与 Android ADB 双引擎：扫描小红书黑名单并核验已注销账号，生成带截图证据的置顶报告，勾选确认后经私信设置开关安全解除拉黑。",
+  "whenToUse": "用户想清理小红书黑名单、通过 iPhone 镜像或 Android 找出黑名单中已注销账号、导出黑名单状态报告或批量取消拉黑失效账号时使用",
   "locales": {
     "en": "locales/en.json",
     "zh-CN": "locales/zh-CN.json"
@@ -22,7 +22,7 @@
       {
         "dir": "manual/guide",
         "name": "guide",
-        "description": "小红书黑名单真实 5 步清理路径、双信号核验与截图报告控制台说明"
+        "description": "iPhone 镜像 / Android 双引擎、小红书黑名单真实 5 步清理路径与截图报告控制台说明"
       }
     ]
   },
@@ -34,38 +34,58 @@
   "tools": [
     {
       "name": "xhs_blacklist_device_status",
-      "description": "检测本机 adb 与已连接的 Android 手机/模拟器状态，以及当前前台是否为小红书 App。",
+      "description": "检测 macOS「iPhone 镜像」窗口与屏幕录制/辅助功能权限，或检测本机 adb 与已连接的 Android 手机/模拟器状态。",
       "parameters": {
         "type": "object",
         "properties": {
+          "driver": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "iphone_mirror",
+              "adb"
+            ],
+            "title": "控制引擎",
+            "description": "可选。auto 在 macOS 优先检测已打开的 iPhone 镜像，否则检查 Android adb；也可显式指定 iphone_mirror 或 adb。"
+          },
           "adbPath": {
             "type": "string",
             "title": "自定义 adb 路径",
-            "description": "可选。留空时按 Cindy 托管目录、Android SDK 与 PATH 自动查找。"
+            "description": "可选（仅 Android ADB）。留空时按 Cindy 托管目录、Android SDK 与 PATH 自动查找。"
           },
           "serial": {
             "type": "string",
             "title": "设备序列号",
-            "description": "可选。指定要检查的 Android 设备序列号。"
+            "description": "可选（仅 Android ADB）。指定要检查的 Android 设备序列号。"
           }
         }
       }
     },
     {
       "name": "xhs_blacklist_inspect_screen",
-      "description": "只读抓取当前手机屏幕 UI 节点树，识别处于黑名单列表、用户详情、私信聊天还是聊天设置页，并返回结构与双信号命中情况。",
+      "description": "只读抓取当前手机屏幕（iPhone 镜像 Vision OCR 或 Android UI 树），识别处于黑名单列表、用户详情、私信聊天还是聊天设置页，并返回结构与双信号命中情况。",
       "parameters": {
         "type": "object",
         "properties": {
+          "driver": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "iphone_mirror",
+              "adb"
+            ],
+            "title": "控制引擎",
+            "description": "可选。auto 自动检测，或指定 iphone_mirror / adb。"
+          },
           "adbPath": {
             "type": "string",
             "title": "自定义 adb 路径",
-            "description": "可选。留空自动查找。"
+            "description": "可选（仅 Android ADB）。留空自动查找。"
           },
           "serial": {
             "type": "string",
             "title": "设备序列号",
-            "description": "可选。留空自动选首台就绪设备。"
+            "description": "可选（仅 Android ADB）。留空自动选首台就绪设备。"
           },
           "strictDualSignal": {
             "type": "boolean",
@@ -75,7 +95,7 @@
           "includeXml": {
             "type": "boolean",
             "title": "返回原始 XML",
-            "description": "可选。调试实机适配问题时设为 true。"
+            "description": "可选（仅 Android ADB）。调试实机适配问题时设为 true。"
           }
         }
       }
@@ -86,6 +106,16 @@
       "parameters": {
         "type": "object",
         "properties": {
+          "driver": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "iphone_mirror",
+              "adb"
+            ],
+            "title": "控制引擎",
+            "description": "可选。auto 自动检测，或指定 iphone_mirror / adb。"
+          },
           "mode": {
             "type": "string",
             "enum": [
@@ -122,12 +152,12 @@
           "serial": {
             "type": "string",
             "title": "设备序列号",
-            "description": "可选。目标 Android 设备序列号。"
+            "description": "可选（仅 Android ADB）。目标 Android 设备序列号。"
           },
           "adbPath": {
             "type": "string",
             "title": "自定义 adb 路径",
-            "description": "可选。"
+            "description": "可选（仅 Android ADB）。"
           }
         }
       }

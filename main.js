@@ -13,7 +13,7 @@ async function callWorker(method, params, options) {
   const reqOpts = {
     method,
     params: params || {},
-    timeoutMs: (options && options.timeoutMs) || 45000,
+    timeoutMs: (options && options.timeoutMs) || 60000,
   };
   if (options && options.maxTotalMs) reqOpts.maxTotalMs = options.maxTotalMs;
   if (options && options.callId) {
@@ -40,7 +40,10 @@ channel.onmessage = async function (event) {
   channel.postMessage({ type: 'panel-ack', reqId: data.reqId });
 
   try {
-    const timeoutMs = data.method === 'blacklist/inspect_screen' ? 35000 : 25000;
+    const timeoutMs =
+      data.method === 'blacklist/inspect_screen' || data.method === 'driver/status' || data.method === 'mirror/status'
+        ? 60000
+        : 30000;
     const result = await callWorker(data.method, data.params, { timeoutMs });
     channel.postMessage({ type: 'panel-rpc-result', reqId: data.reqId, ok: true, result });
   } catch (err) {
@@ -61,9 +64,13 @@ cindy.onHostMessage(async function (msg) {
   try {
     if (msg.tool === 'xhs_blacklist_device_status') {
       const result = await callWorker(
-        'adb/status',
-        { adbPath: args.adbPath || '', serial: args.serial || '' },
-        { callId: msg.callId, timeoutMs: 20000 }
+        'driver/status',
+        {
+          driver: args.driver || 'auto',
+          adbPath: args.adbPath || '',
+          serial: args.serial || '',
+        },
+        { callId: msg.callId, timeoutMs: 45000 }
       );
       await cindy.send({ type: 'tool-result', callId: msg.callId, ok: true, result });
       return;
@@ -73,13 +80,14 @@ cindy.onHostMessage(async function (msg) {
       const result = await callWorker(
         'blacklist/inspect_screen',
         {
+          driver: args.driver || 'auto',
           adbPath: args.adbPath || '',
           serial: args.serial || '',
           includeScreenshot: false,
           includeXml: Boolean(args.includeXml),
           strictDualSignal: args.strictDualSignal !== false,
         },
-        { callId: msg.callId, timeoutMs: 30000 }
+        { callId: msg.callId, timeoutMs: 45000 }
       );
       await cindy.send({ type: 'tool-result', callId: msg.callId, ok: true, result });
       return;
@@ -93,6 +101,7 @@ cindy.onHostMessage(async function (msg) {
       const result = await callWorker(
         'blacklist/run_batch',
         {
+          driver: args.driver || 'auto',
           adbPath: args.adbPath || '',
           serial: args.serial || '',
           mode,

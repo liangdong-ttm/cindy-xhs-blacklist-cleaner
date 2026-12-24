@@ -27,11 +27,20 @@
     <section class="grid-top">
       <div class="card">
         <div class="card-head">
-          <h2 id="t-device-card">步骤 1：连接 Android 手机或模拟器</h2>
+          <h2 id="t-device-card">步骤 1：连接设备（iPhone 镜像 / Android）</h2>
           <span class="status-dot" id="device-status-pill">未检测</span>
         </div>
-        <div class="device-meta" id="device-meta">点击「刷新设备」检查本机 adb 与已连接设备。</div>
+        <div class="device-meta" id="device-meta">点击「刷新设备」检查 iPhone 镜像窗口或 Android ADB 连接。</div>
         <div class="field-row">
+          <label class="field">
+            <span id="t-label-driver">控制引擎</span>
+            <select id="select-driver">
+              <option value="iphone_mirror">macOS + iPhone 镜像（推荐 iPhone 用户，免数据线/越狱）</option>
+              <option value="adb">Android 手机 / 模拟器（ADB USB 调试）</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row hidden" id="adb-fields">
           <label class="field">
             <span id="t-label-device">目标设备</span>
             <select id="select-device">
@@ -44,7 +53,7 @@
           </label>
         </div>
         <div class="hint-box" id="t-prep-hint">
-          先在小红书进入 <strong>我 → 设置 → 隐私设置 → 黑名单</strong>。小米/红米手机需在开发者选项中开启「USB 调试（安全设置）」，否则仅可读取无法模拟点击（亦可用电脑安卓模拟器）。
+          请先在 Mac 打开系统自带的「iPhone 镜像」并进入小红书 <strong>我 → 设置 → 隐私设置 → 黑名单</strong>，保持窗口可见且授予「屏幕录制」与「辅助功能」权限。
         </div>
       </div>
 

@@ -1,0 +1,284 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const {
+  parseMirrorBlacklistRows,
+  parseMirrorProfileDetail,
+  parseMirrorChatPage,
+  parseMirrorChatSettings,
+} = require('../node/mirror.cjs');
+const { createMirrorRunner } = require('../node/mirror-runner.cjs');
+
+function line(text, x, y, w = 0.25, h = 0.035) {
+  return {
+    text,
+    relLeft: x,
+    relTop: y,
+    relRight: x + w,
+    relBottom: y + h,
+    relCx: x + w / 2,
+    relCy: y + h / 2,
+    confidence: 0.99,
+  };
+}
+
+test('parseMirrorBlacklistRows identifies blacklist header and rows', () => {
+  const lines = [
+    line('22:08', 0.1, 0.03, 0.1, 0.025),
+    line('黑名单', 0.42, 0.105, 0.16, 0.03),
+    line('用户已注销', 0.22, 0.18, 0.28, 0.03),
+    line('魔镜', 0.22, 0.27, 0.12, 0.03),
+    line('小红书普通用户', 0.22, 0.36, 0.32, 0.03),
+  ];
+
+  const parsed = parseMirrorBlacklistRows(lines);
+  assert.equal(parsed.isBlacklistPage, true);
+  assert.equal(parsed.rows.length, 3);
+  assert.equal(parsed.rows[0].displayName, '用户已注销');
+  assert.equal(parsed.rows[0].listLooksDeactivated, true);
+  assert.equal(parsed.rows[1].displayName, '魔镜');
+  assert.equal(parsed.rows[1].listLooksDeactivated, false);
+  assert.ok(parsed.rows[0].relTap.x > 0.2 && parsed.rows[0].relTap.y > 0.15);
+  assert.equal(parsed.rows[0].cropRel.length, 4);
+});
+
+test('parseMirrorProfileDetail enforces strict dual-signal and blocks spoofed nicknames', () => {
+  // 1. Real deactivated user: BOTH 用户已注销 AND 小红书号：(null)
+  const realDeactivated = parseMirrorProfileDetail([
+    line('用户已注销', 0.26, 0.18, 0.28, 0.035),
+    line('小红书号：(null)', 0.26, 0.225, 0.35, 0.028),
+    line('发私信', 0.68, 0.31, 0.16, 0.035),
+    line('已拉黑，无法查看对方内容', 0.2, 0.55, 0.55, 0.03),
+  ]);
+  assert.equal(realDeactivated.pageType, 'profile_detail');
+  assert.equal(realDeactivated.verdict, 'CONFIRMED_DEACTIVATED');
+  assert.equal(realDeactivated.signals.nameDeactivated, true);
+  assert.equal(realDeactivated.signals.redIdNull, true);
+  assert.ok(realDeactivated.messageButton?.relTap);
+
+  // 2. Spoofed active user: nickname = 用户已注销, but has real Red ID
+  const spoofed = parseMirrorProfileDetail([
+    line('用户已注销', 0.26, 0.18, 0.28, 0.035),
+    line('小红书号：95271234', 0.26, 0.225, 0.35, 0.028),
+    line('发私信', 0.68, 0.31, 0.16, 0.035),
+  ]);
+  assert.equal(spoofed.verdict, 'ACTIVE');
+  assert.equal(spoofed.reason, 'spoofed_name_blocked_by_real_red_id');
+
+  // 3. Single-signal missing Red ID line -> fail closed SUSPECTED_REVIEW
+  const ambiguous = parseMirrorProfileDetail([
+    line('用户已注销', 0.26, 0.18, 0.28, 0.035),
+    line('发私信', 0.68, 0.31, 0.16, 0.035),
+    line('已拉黑', 0.2, 0.55, 0.3, 0.03),
+  ]);
+  assert.equal(ambiguous.verdict, 'SUSPECTED_REVIEW');
+
+  // 4. Normal active user
+  const active = parseMirrorProfileDetail([
+    line('魔镜', 0.26, 0.18, 0.14, 0.035),
+    line('小红书号：Mojingdeshijie', 0.26, 0.225, 0.44, 0.028),
+    line('发私信', 0.68, 0.31, 0.16, 0.035),
+  ]);
+  assert.equal(active.verdict, 'ACTIVE');
+  assert.equal(active.signals.redIdValue, 'Mojingdeshijie');
+});
+
+test('parseMirrorChatPage and parseMirrorChatSettings locate IM switch controls', () => {
+  const chat = parseMirrorChatPage([
+    line('用户已注销', 0.36, 0.105, 0.28, 0.03),
+    line('请友善发言，对方未回复前只能发送1条消息', 0.15, 0.78, 0.7, 0.03),
+    line('发消息...', 0.12, 0.90, 0.3, 0.03),
+  ]);
+  assert.equal(chat.isChatPage, true);
+  assert.ok(chat.topRightMoreRel.x > 0.85 && chat.topRightMoreRel.y < 0.16);
+
+  const settings = parseMirrorChatSettings([
+    line('聊天设置', 0.4, 0.105, 0.2, 0.03),
+    line('加入黑名单', 0.08, 0.42, 0.28, 0.032),
+    line('举报', 0.08, 0.50, 0.14, 0.032),
+    line('清空聊天记录', 0.08, 0.58, 0.3, 0.032),
+    line('已解除拉黑', 0.35, 0.48, 0.28, 0.03),
+  ]);
+  assert.equal(settings.isChatSettingsPage, true);
+  assert.equal(settings.unblockedToastVisible, true);
+  assert.ok(settings.switchRelTap.x > 0.8 && Math.abs(settings.switchRelTap.y - 0.436) < 0.03);
+});
+
+test('createMirrorRunner executes scan report (sorted deactivated first) then 5-step delete_selected', async () => {
+  let screen = 'blacklist';
+  let currentUser = null;
+  let switchIsRedOn = true;
+  let removedUsers = new Set();
+
+  const users = [
+    { name: '魔镜', y: 0.20, redId: 'Mojingdeshijie', profileName: '魔镜' },
+    { name: '用户已注销', y: 0.30, redId: '(null)', profileName: '用户已注销' },
+  ];
+
+  const mockClient = {
+    async focus() {
+      return { ok: true };
+    },
+    async capture(opts = {}) {
+      let lines = [];
+      let colorSample = null;
+      if (screen === 'blacklist') {
+        lines = [
+          line('黑名单', 0.42, 0.105, 0.16, 0.03),
+          ...users
+            .filter((u) => !removedUsers.has(u.name))
+            .map((u) => line(u.name, 0.22, u.y, 0.26, 0.03)),
+        ];
+      } else if (screen === 'profile') {
+        lines = [
+          line(currentUser.profileName, 0.26, 0.18, 0.28, 0.035),
+          line(`小红书号：${currentUser.redId}`, 0.26, 0.225, 0.36, 0.028),
+          line('发私信', 0.68, 0.31, 0.16, 0.035),
+        ];
+      } else if (screen === 'chat') {
+        lines = [
+          line(currentUser.profileName, 0.36, 0.105, 0.28, 0.03),
+          line('只能发送1条消息', 0.2, 0.78, 0.4, 0.03),
+        ];
+      } else if (screen === 'chat_settings') {
+        lines = [
+          line('聊天设置', 0.4, 0.105, 0.2, 0.03),
+          line('加入黑名单', 0.08, 0.42, 0.28, 0.032),
+          line('举报', 0.08, 0.50, 0.14, 0.032),
+          ...(switchIsRedOn ? [] : [line('已解除拉黑', 0.36, 0.52, 0.26, 0.03)]),
+        ];
+        if (opts.sampleRel) {
+          colorSample = { ok: true, isRedOn: switchIsRedOn, redRatio: switchIsRedOn ? 0.42 : 0.0 };
+        }
+      }
+      return {
+        ok: true,
+        window: { id: 3052, owner: 'iPhone镜像', width: 346, height: 760 },
+        imageWidth: 692,
+        imageHeight: 1520,
+        lines,
+        colorSample,
+        screenshotDataUrl: opts.includeShot ? 'data:image/jpeg;base64,AAAA' : null,
+      };
+    },
+    async click(relX, relY) {
+      if (screen === 'blacklist') {
+        const hit = users
+          .filter((u) => !removedUsers.has(u.name))
+          .find((u) => Math.abs(relY - (u.y + 0.015)) < 0.05);
+        if (hit) {
+          currentUser = hit;
+          screen = 'profile';
+        }
+      } else if (screen === 'profile' && relX > 0.6 && relY > 0.28 && relY < 0.38) {
+        screen = 'chat';
+      } else if (screen === 'chat' && relX > 0.85 && relY < 0.16) {
+        screen = 'chat_settings';
+      } else if (screen === 'chat_settings' && relX > 0.8 && Math.abs(relY - 0.436) < 0.05) {
+        switchIsRedOn = false;
+        removedUsers.add(currentUser.name);
+      }
+      return { ok: true };
+    },
+    async pressBack() {
+      if (screen === 'chat_settings') screen = 'chat';
+      else if (screen === 'chat') screen = 'profile';
+      else if (screen === 'profile') screen = 'blacklist';
+      return { ok: true };
+    },
+    async scroll() {
+      return { ok: true };
+    },
+  };
+
+  const runner = createMirrorRunner(mockClient, {
+    sleep: async () => {},
+    rng: () => 0.5,
+  });
+
+  // Phase 1: Full scan (read-only)
+  const scanJob = await runner.runBatchSync({
+    mode: 'scan',
+    scanScope: 'full',
+    captureScreenshots: true,
+    maxInspect: 10,
+    maxScrolls: 3,
+  });
+
+  assert.equal(scanJob.status, 'completed');
+  assert.equal(scanJob.stats.checked, 2);
+  assert.equal(scanJob.stats.deactivated, 1);
+  assert.equal(scanJob.stats.active, 1);
+  assert.equal(scanJob.stats.unblocked, 0);
+  assert.equal(removedUsers.size, 0);
+  // Confirmed deactivated must be sorted first!
+  assert.equal(scanJob.items[0].verdict, 'CONFIRMED_DEACTIVATED');
+  assert.equal(scanJob.items[0].displayName, '用户已注销');
+  assert.ok(scanJob.items[0].listScreenshot);
+  assert.ok(scanJob.items[0].profileScreenshot);
+  assert.equal(scanJob.items[1].verdict, 'ACTIVE');
+
+  // Phase 2: Delete only the user-selected deactivated account
+  const target = scanJob.items[0];
+  const delJob = await runner.runBatchSync({
+    mode: 'delete_selected',
+    selectedRowKeys: [target.rowKey],
+    selectedDisplayNames: [target.displayName],
+    captureScreenshots: true,
+    maxInspect: 10,
+    batchRemoveLimit: 10,
+    maxScrolls: 3,
+  });
+
+  assert.equal(delJob.status, 'completed');
+  assert.equal(delJob.stats.unblocked, 1);
+  assert.equal(removedUsers.has('用户已注销'), true);
+  assert.equal(removedUsers.has('魔镜'), false);
+  const unblockedItem = delJob.items.find((i) => i.actionTaken === 'unblocked');
+  assert.ok(unblockedItem);
+  assert.equal(unblockedItem.unblockMethod, 'iphone_mirror_im_switch');
+});
+
+test('createMirrorRunner stops immediately on risk control captcha', async () => {
+  const mockClient = {
+    async focus() { return { ok: true }; },
+    async capture() {
+      return {
+        ok: true,
+        lines: [line('请拖动滑块完成安全验证', 0.2, 0.45, 0.6, 0.04)],
+      };
+    },
+    async click() { return { ok: true }; },
+    async pressBack() { return { ok: true }; },
+    async scroll() { return { ok: true }; },
+  };
+  const runner = createMirrorRunner(mockClient, { sleep: async () => {} });
+  const job = await runner.runBatchSync({ mode: 'scan', maxInspect: 5 });
+  assert.equal(job.status, 'stopped');
+  assert.equal(job.stopReason, 'RISK_CONTROL_DETECTED');
+});
+
+test('createMirrorRunner detects iPhone Mirroring paused overlay cleanly', async () => {
+  const mockClient = {
+    async focus() { return { ok: true }; },
+    async capture() {
+      return {
+        ok: true,
+        window: { id: 3052, owner: 'iPhone镜像', width: 346, height: 760 },
+        imageWidth: 346,
+        imageHeight: 760,
+        lines: [line('连接暂停', 0.35, 0.52, 0.3, 0.03), line('继续', 0.4, 0.62, 0.2, 0.03)],
+      };
+    },
+  };
+  const runner = createMirrorRunner(mockClient, { sleep: async () => {} });
+  const insp = await runner.inspectScreen({});
+  assert.equal(insp.detectedPage, 'mirror_paused');
+  assert.equal(insp.blacklist.rowCount, 0);
+
+  const job = await runner.runBatchSync({ mode: 'scan', maxInspect: 5 });
+  assert.equal(job.status, 'stopped');
+  assert.equal(job.stopReason, 'MIRROR_PAUSED');
+});
