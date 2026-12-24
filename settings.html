@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>小红书黑名单清理 · 插件设置</title>
+  <style>
+    * { box-sizing: border-box; min-width: 0; max-width: 100%; }
+    body {
+      margin: 0;
+      padding: 12px 14px 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--text-primary, inherit);
+    }
+    .sec-title {
+      font-size: 13.5px;
+      font-weight: 650;
+      margin: 0 0 4px;
+    }
+    .sec-desc {
+      margin: 0 0 12px;
+      font-size: 12px;
+      color: var(--text-secondary, #666);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px 12px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .field-label {
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--text-primary, inherit);
+    }
+    .field-hint {
+      font-size: 11px;
+      color: var(--text-secondary, #666);
+    }
+    input[type="number"],
+    input[type="text"],
+    select {
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border-default, rgba(128,128,128,0.28));
+      background: var(--surface, rgba(128,128,128,0.06));
+      color: var(--text-primary, inherit);
+      font-size: 13px;
+      outline: none;
+    }
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .preset-btn {
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border-default, rgba(128,128,128,0.3));
+      background: transparent;
+      color: var(--text-primary, inherit);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .preset-btn.active {
+      background: rgba(224, 36, 66, 0.14);
+      border-color: #e02442;
+      color: #e02442;
+      font-weight: 600;
+    }
+    .inline-pair {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .toggles {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-default, rgba(128,128,128,0.18));
+    }
+    .chk {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .chk input { margin-top: 3px; }
+    .actions {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .btn {
+      padding: 7px 14px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary {
+      background: #e02442;
+      color: #fff;
+    }
+    .btn-ghost {
+      background: transparent;
+      border-color: var(--border-default, rgba(128,128,128,0.3));
+      color: var(--text-primary, inherit);
+    }
+    .status-msg {
+      font-size: 12px;
+      color: #16a34a;
+      font-weight: 550;
+    }
+    .feedback-box {
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border-default, rgba(128,128,128,0.22));
+      background: var(--surface, rgba(128,128,128,0.05));
+      font-size: 12px;
+      color: var(--text-secondary, #666);
+    }
+    .feedback-box strong { color: var(--text-primary, inherit); }
+    .feedback-links {
+      margin-top: 6px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    a {
+      color: #e02442;
+      text-decoration: none;
+      font-weight: 550;
+    }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <h3 class="sec-title">单次操作安全上限与默认策略</h3>
+  <p class="sec-desc">
+    为避免误操作、界面适配差异或小红书风控，建议小批量分批执行（默认每次最多解除拉黑 <strong>5 人</strong>）。保存后会立即同步到插件控制台和对话工具。
+  </p>
+
+  <div class="grid">
+    <div class="field">
+      <label class="field-label" for="s-batch-remove">单次最多解除拉黑人数（安全上限）</label>
+      <input id="s-batch-remove" type="number" min="1" max="50" value="5">
+      <div class="preset-row" id="remove-presets">
+        <button class="preset-btn" type="button" data-val="3">3 人（首测）</button>
+        <button class="preset-btn active" type="button" data-val="5">5 人（推荐）</button>
+        <button class="preset-btn" type="button" data-val="10">10 人</button>
+        <button class="preset-btn" type="button" data-val="20">20 人</button>
+      </div>
+      <span class="field-hint">达到该数量立即自动停机并汇报本轮实际移除人数。</span>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="s-max-inspect">单次最多核验详情人数</label>
+      <input id="s-max-inspect" type="number" min="1" max="1500" value="30">
+      <span class="field-hint">扫描报告每轮最多点进多少位用户详情页复核（默认 30 人）。</span>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="s-driver">默认控制引擎</label>
+      <select id="s-driver">
+        <option value="iphone_mirror">macOS + iPhone 镜像（推荐 iPhone 用户）</option>
+        <option value="adb">Android 手机 / 模拟器（ADB）</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="s-scope">默认扫描范围</label>
+      <select id="s-scope">
+        <option value="fast_named">极速精准：仅核验列表显示「用户已注销」行（推荐）</option>
+        <option value="full">全量深度：逐行点进所有未缓存用户头像核验</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label class="field-label">解除拉黑后随机间隔（ms）</label>
+      <div class="inline-pair">
+        <input id="s-min-delay" type="number" min="500" max="15000" value="1500">
+        <span>~</span>
+        <input id="s-max-delay" type="number" min="800" max="20000" value="3000">
+      </div>
+      <span class="field-hint">每次成功解除拉黑后的随机停顿，降低频控风险。</span>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="s-adb-path">自定义 adb 路径（仅 Android 可选）</label>
+      <input id="s-adb-path" type="text" placeholder="留空自动识别 Cindy 托管 / SDK / PATH">
+    </div>
+  </div>
+
+  <div class="toggles">
+    <label class="chk">
+      <input id="s-strict-dual" type="checkbox" checked>
+      <span><strong>严格双信号保护（推荐开启）</strong>：详情页必须同时命中「用户已注销」与「小红书号：(null)」，防止正常用户改名伪装被误删。</span>
+    </label>
+    <label class="chk">
+      <input id="s-screenshots" type="checkbox" checked>
+      <span><strong>全链路截图留痕</strong>：在控制台保留列表屏、红十字点击落点、详情核验与删除前后画面，出问题时可直接附带提交 Issue。</span>
+    </label>
+    <label class="chk">
+      <input id="s-skip-cached" type="checkbox" checked>
+      <span><strong>断点续跑</strong>：自动跳过已核验过的活跃账号，避免重复点击。</span>
+    </label>
+  </div>
+
+  <div class="actions">
+    <button class="btn btn-primary" id="btn-save" type="button">保存设置</button>
+    <button class="btn btn-ghost" id="btn-reset" type="button">恢复推荐默认（每次 5 人）</button>
+    <span class="status-msg" id="save-status"></span>
+  </div>
+
+  <div class="feedback-box">
+    <div><strong>测试遇到问题或点击偏差？</strong></div>
+    <div>
+      在 Cindy 对话中直接说<strong>「小红书黑名单插件出问题了，帮我提 issue」</strong>或输入 <code>/xhs-blacklist-report-issue</code>，内置反馈 Skill 会自动整理本次操作数量、脱敏日志与失败截图，引导你一键提交到 GitHub 便于持续优化。
+    </div>
+    <div class="feedback-links">
+      <a href="https://github.com/liangdong-ttm/cindy-xhs-blacklist-cleaner">GitHub 公开仓库 ↗</a>
+      <a href="https://github.com/liangdong-ttm/cindy-xhs-blacklist-cleaner/issues/new">提交 GitHub Issue ↗</a>
+    </div>
+  </div>
+
+  <script src="/settings.js"></script>
+</body>
+</html>

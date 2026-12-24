@@ -21,6 +21,7 @@
       <div class="hero-actions">
         <button class="btn btn-secondary" id="btn-refresh-device" type="button">刷新设备</button>
         <button class="btn btn-secondary" id="btn-inspect" type="button">探测当前屏</button>
+        <button class="btn btn-ghost" id="btn-export-issue" type="button">导出问题诊断包</button>
       </div>
     </header>
 
@@ -71,12 +72,12 @@
             </select>
           </label>
           <label class="field">
-            <span id="t-label-max-inspect">本轮最多核验详情人数</span>
-            <input id="input-max-inspect" type="number" min="1" max="1500" value="100">
+            <span id="t-label-max-inspect">本轮最多核验详情人数（同步插件设置）</span>
+            <input id="input-max-inspect" type="number" min="1" max="1500" value="30">
           </label>
           <label class="field">
-            <span id="t-label-batch-remove">单批最多删除人数（防风控）</span>
-            <input id="input-batch-remove" type="number" min="1" max="100" value="20">
+            <span id="t-label-batch-remove">单次最多解除拉黑人数（安全上限）</span>
+            <input id="input-batch-remove" type="number" min="1" max="50" value="5">
           </label>
           <label class="field">
             <span id="t-label-delay">删除后随机间隔 (ms)</span>
@@ -124,21 +125,28 @@
         <div class="stat-value" id="stat-listed">0</div>
       </div>
       <div class="stat-tile">
-        <div class="stat-label" id="t-stat-checked">核验详情页</div>
-        <div class="stat-value" id="stat-checked">0</div>
+        <div class="stat-label" id="t-stat-checked">本次核验 / 上限</div>
+        <div class="stat-value" id="stat-checked">0 / 30</div>
       </div>
       <div class="stat-tile stat-ok">
         <div class="stat-label" id="t-stat-deactivated">确认已注销</div>
         <div class="stat-value" id="stat-deactivated">0</div>
       </div>
       <div class="stat-tile stat-accent">
-        <div class="stat-label" id="t-stat-unblocked">已解除拉黑</div>
-        <div class="stat-value" id="stat-unblocked">0</div>
+        <div class="stat-label" id="t-stat-unblocked">本次解除 / 上限</div>
+        <div class="stat-value" id="stat-unblocked">0 / 5</div>
       </div>
       <div class="stat-tile stat-warn">
         <div class="stat-label" id="t-stat-speed">引擎耗时 / 留痕帧</div>
         <div class="stat-value stat-value-sm" id="stat-speed">-</div>
       </div>
+    </section>
+
+    <section class="op-banner" id="op-summary-banner">
+      <div class="op-banner-text" id="op-summary-text">
+        安全护栏生效中：当前单次最多解除拉黑 <strong>5 人</strong>、单次最多核验 <strong>30 人</strong>（可在 Cindy 插件设置页或上方调整）。
+      </div>
+      <a class="op-banner-link" href="https://github.com/liangdong-ttm/cindy-xhs-blacklist-cleaner/issues">遇到问题？反馈 GitHub Issue ↗</a>
     </section>
 
     <section class="card hidden" id="inspect-card">

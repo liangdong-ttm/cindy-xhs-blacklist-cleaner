@@ -3,12 +3,13 @@
   "minCindyVersion": "0.1.200",
   "id": "xhs-blacklist-cleaner",
   "name": "小红书黑名单清理",
-  "version": "1.3.2",
-  "releaseNotes": "新增小红书全页面容错自动寻路与直接解除拉黑双路径：1）新增 detectXiaohongshuPage + navigateToBlacklist 自动寻路状态机，无论当前停在首页/我/侧边栏/设置/隐私设置，或返回时意外退回上级页，都能自动沿「我 → ☰菜单 → 设置 → 隐私设置 → 黑名单」找回黑名单并输出每步寻路留痕图；2）同时支持主页直点「解除拉黑 + 二次弹窗确认（同行精准匹配）」与「发私信 → ... → 关闭黑名单开关」双路径；3）修复顶部 2 行聚焦/悬浮栏拦截与 iOS 列表触底回弹无限滚动问题。",
+  "version": "1.4.0",
+  "releaseNotes": "1）基于真实「用户已注销」录屏验证并修复 Apple Vision 全角「（null）口/◎/回」双信号识别与私信右上角「...」动态坐标对齐；2）新增 Cindy 原生插件设置页（默认单次最多解除拉黑 5 人、单次核验 30 人，防止误操作与风控）并在控制台与对话工具结果中醒目展示每次操作数量与上限；3）随包捆绑 Issue 反馈引导 Skill（/xhs-blacklist-report-issue）与一键诊断包导出工具，测试者遇到问题可一键打包日志与红十字截图提交至 GitHub Issues。",
   "entry": "main.js",
   "icon": "assets/icon.png",
-  "description": "支持 macOS iPhone 镜像与 Android ADB 双引擎：扫描小红书黑名单并核验已注销账号，生成带截图证据的置顶报告，勾选确认后经私信设置开关安全解除拉黑。",
-  "whenToUse": "用户想清理小红书黑名单、通过 iPhone 镜像或 Android 找出黑名单中已注销账号、导出黑名单状态报告或批量取消拉黑失效账号时使用",
+  "settingsHtml": "settings.html",
+  "description": "支持 macOS iPhone 镜像与 Android ADB 双引擎：扫描小红书黑名单并双信号核验已注销账号，设置页可配单次安全人数上限（默认 5 人），全链路红十字截图留痕并内置 Issue 反馈助手。",
+  "whenToUse": "用户想清理小红书黑名单、通过 iPhone 镜像或 Android 找出黑名单中已注销账号、查看单次操作数量限制，或在测试本插件遇到识别/点击问题需要导出诊断包与提交 GitHub Issue 时使用",
   "locales": {
     "en": "locales/en.json",
     "zh-CN": "locales/zh-CN.json"
@@ -22,7 +23,16 @@
       {
         "dir": "manual/guide",
         "name": "guide",
-        "description": "iPhone 镜像 / Android 双引擎、小红书黑名单真实 5 步清理路径与截图报告控制台说明"
+        "description": "iPhone 镜像 / Android 双引擎、小红书黑名单真实 5 步清理路径、安全人数上限设置与截图报告控制台说明"
+      }
+    ]
+  },
+  "skill": {
+    "items": [
+      {
+        "dir": "skills/xhs-blacklist-report-issue",
+        "name": "xhs-blacklist-report-issue",
+        "description": "当测试或使用「小红书黑名单清理」插件遇到识别失败、点击偏移、未找到按钮、风控中断或异常报错时，自动收集脱敏环境诊断信息与留痕截图，引导用户核对隐私后提交到 GitHub Issues。"
       }
     ]
   },
@@ -34,7 +44,7 @@
   "tools": [
     {
       "name": "xhs_blacklist_device_status",
-      "description": "检测 macOS「iPhone 镜像」窗口与屏幕录制/辅助功能权限，或检测本机 adb 与已连接的 Android 手机/模拟器状态。",
+      "description": "检测 macOS「iPhone 镜像」窗口与屏幕录制/辅助功能权限，或检测本机 adb 与已连接的 Android 手机/模拟器状态，并返回当前生效的安全人数上限配置。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -90,7 +100,7 @@
           "strictDualSignal": {
             "type": "boolean",
             "title": "严格双信号",
-            "description": "默认 true：要求详情页同时命中「用户已注销」与「小红书号：(null)」。"
+            "description": "默认读取插件设置（true）：要求详情页同时命中「用户已注销」与「小红书号：(null)」。"
           },
           "includeXml": {
             "type": "boolean",
@@ -102,7 +112,7 @@
     },
     {
       "name": "xhs_blacklist_run_batch",
-      "description": "在当前小红书黑名单页执行一小批只读扫描（scan）或双信号核验后经私信开关取消拉黑（clean）；默认 scan，绝不静默删人。",
+      "description": "在当前小红书黑名单页执行一小批只读扫描（scan）或双信号核验后经私信开关取消拉黑（clean）；默认读取插件设置页配置的单次安全上限（默认每次最多解除拉黑 5 人）并在返回结果中明确展示本次操作数量。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -137,12 +147,12 @@
           "maxInspect": {
             "type": "integer",
             "title": "本批最多核验人数",
-            "description": "单次工具调用最多检查 1–30 人；1500 人大规模截图报告与勾选删除建议在插件控制台面板运行。"
+            "description": "可选。不传则自动读取 Cindy 插件设置页配置（默认 30 人，单次工具调用范围 1–50 人）。"
           },
           "batchRemoveLimit": {
             "type": "integer",
             "title": "本批最多移除人数",
-            "description": "clean 模式下最多移除 1–20 人，达到上限自动暂停防风控。"
+            "description": "可选。不传则自动读取 Cindy 插件设置页配置（默认 5 人，范围 1–50 人），达到上限立即停机防误操作。"
           },
           "strictDualSignal": {
             "type": "boolean",
@@ -153,6 +163,45 @@
             "type": "string",
             "title": "设备序列号",
             "description": "可选（仅 Android ADB）。目标 Android 设备序列号。"
+          },
+          "adbPath": {
+            "type": "string",
+            "title": "自定义 adb 路径",
+            "description": "可选（仅 Android ADB）。"
+          }
+        }
+      }
+    },
+    {
+      "name": "xhs_blacklist_collect_diagnostics",
+      "description": "只读导出问题诊断包（脱敏环境信息、本次操作数量、最近日志、最近留痕与当前屏幕截图以及预填 GitHub Issue 模板和提交链接），供测试者反馈 Bug 到 GitHub Issues。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "problemSummary": {
+            "type": "string",
+            "title": "问题简述",
+            "description": "可选。用户描述的异常现象，将自动填入 Issue 模板正文。"
+          },
+          "captureLiveFrame": {
+            "type": "boolean",
+            "title": "附带当前屏幕快照",
+            "description": "默认 true：额外抓取当前手机画面一并存入诊断包目录，方便定位 UI 适配问题。"
+          },
+          "driver": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "iphone_mirror",
+              "adb"
+            ],
+            "title": "控制引擎",
+            "description": "可选。留空自动读取插件设置。"
+          },
+          "serial": {
+            "type": "string",
+            "title": "设备序列号",
+            "description": "可选（仅 Android ADB）。"
           },
           "adbPath": {
             "type": "string",

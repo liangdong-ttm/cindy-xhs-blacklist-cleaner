@@ -224,8 +224,8 @@
       adbPath: $('input-adb-path').value.trim(),
       serial: $('select-device').value,
       scanScope: $('select-scope').value,
-      maxInspect: Number($('input-max-inspect').value) || 100,
-      batchRemoveLimit: Number($('input-batch-remove').value) || 20,
+      maxInspect: Math.max(1, Math.min(1500, Number($('input-max-inspect').value) || 30)),
+      batchRemoveLimit: Math.max(1, Math.min(50, Number($('input-batch-remove').value) || 5)),
       minDelayMs: Number($('input-min-delay').value) || 1500,
       maxDelayMs: Number($('input-max-delay').value) || 3000,
       captureScreenshots: $('chk-screenshots').checked,
@@ -234,13 +234,41 @@
     };
   }
 
+  function updateOperationSummary(job) {
+    const cfg = readFormConfig();
+    const s = (job && job.stats) || {};
+    const checked = s.checked || 0;
+    const unblocked = s.unblocked || 0;
+    const listed = s.listedTotal || 0;
+    const deactivated = s.deactivated || 0;
+    const errors = s.errors || 0;
+
+    $('stat-checked').textContent = `${checked} / ${cfg.maxInspect}`;
+    $('stat-unblocked').textContent = `${unblocked} / ${cfg.batchRemoveLimit}`;
+
+    const bannerEl = $('op-summary-text');
+    if (!bannerEl) return;
+    if (!job || job.status === 'idle') {
+      bannerEl.innerHTML = isEn
+        ? `Safety cap active: max <strong>${cfg.batchRemoveLimit}</strong> unblocks/batch, max <strong>${cfg.maxInspect}</strong> profile checks/run (configurable in Cindy Plugin Settings).`
+        : `安全护栏生效中：当前单次最多解除拉黑 <strong>${cfg.batchRemoveLimit} 人</strong>、单次最多核验 <strong>${cfg.maxInspect} 人</strong>（可在 Cindy 插件设置页或上方随时调整）。`;
+      return;
+    }
+    const reasonHint = job.stopReason ? `（${escapeHtml(job.stopReason)}）` : '';
+    bannerEl.innerHTML = isEn
+      ? `Current batch: listed <strong>${listed}</strong> · checked <strong>${checked}/${cfg.maxInspect}</strong> · deactivated <strong>${deactivated}</strong> · unblocked <strong>${unblocked}/${cfg.batchRemoveLimit}</strong> · errors <strong>${errors}</strong> · audit shots <strong>${auditFrames.length}</strong> ${reasonHint}`
+      : `本轮操作数量：扫描列表 <strong>${listed} 行</strong> · 核验详情 <strong>${checked} / ${cfg.maxInspect} 人</strong> · 确认已注销 <strong>${deactivated} 人</strong> · 实际解除拉黑 <strong>${unblocked} / ${cfg.batchRemoveLimit} 人</strong> · 异常 <strong>${errors}</strong> · 留痕截图 <strong>${auditFrames.length} 张</strong> ${reasonHint}`;
+  }
+
   async function persistConfig() {
     const cfg = readFormConfig();
     await fetch('/kv', {
       method: 'PUT',
       body: JSON.stringify({ ...cfg, cachedActiveKeys: cachedActiveKeys.slice(-1800) }),
     });
+    channel.postMessage({ type: 'settings-changed', source: 'panel' });
     updateCacheBadge();
+    updateOperationSummary(latestJob);
   }
 
   function appendLocalLog(level, message) {
@@ -698,9 +726,8 @@
     };
     $('stat-status').textContent = statusMap[job.status] || job.status;
     $('stat-listed').textContent = String(s.listedTotal || 0);
-    $('stat-checked').textContent = String(s.checked || 0);
     $('stat-deactivated').textContent = String(s.deactivated || 0);
-    $('stat-unblocked').textContent = String(s.unblocked || 0);
+    updateOperationSummary(job);
 
     const m = job.metrics || {};
     const framePart = m.avgFrameMs ? `${m.avgFrameMs}ms/帧` : '-';
@@ -902,13 +929,54 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  async function exportIssueBundle() {
+    $('btn-export-issue').disabled = true;
+    try {
+      const cfg = readFormConfig();
+      const res = await rpc('diagnostics/export', {
+        driver: cfg.driver,
+        adbPath: cfg.adbPath,
+        serial: cfg.serial,
+        settings: cfg,
+        captureLiveFrame: true,
+      }, 45000);
+      if (res?.markdown) {
+        const blob = new Blob([res.markdown], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `xhs-blacklist-issue-${Date.now()}.md`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      const shotCount = Array.isArray(res?.savedScreenshots) ? res.savedScreenshots.length : 0;
+      appendLocalLog(
+        'success',
+        `已生成问题诊断包（含 ${shotCount} 张截图 + Issue 模板）：${res?.bundleDir || '已下载'}。你也可在 Cindy 对话中直接说「提交 issue」由反馈助手引导提交。`
+      );
+    } catch (err) {
+      appendLocalLog('error', `导出问题诊断包失败：${err.message || err}`);
+    } finally {
+      $('btn-export-issue').disabled = false;
+    }
+  }
+
   $('select-driver').addEventListener('change', async () => {
     updateDriverUi();
     await persistConfig();
     await refreshDevices();
   });
+  $('input-batch-remove').addEventListener('change', persistConfig);
+  $('input-max-inspect').addEventListener('change', persistConfig);
   $('btn-refresh-device').addEventListener('click', refreshDevices);
   $('btn-inspect').addEventListener('click', inspectScreen);
+  $('btn-export-issue').addEventListener('click', exportIssueBundle);
+
+  channel.addEventListener('message', (ev) => {
+    if (ev?.data?.type === 'settings-changed' && ev.data.source !== 'panel') {
+      loadConfig().then(() => updateOperationSummary(latestJob));
+    }
+  });
   $('btn-close-inspect').addEventListener('click', () => $('inspect-card').classList.add('hidden'));
   $('btn-scan').addEventListener('click', startScan);
   $('btn-delete-selected').addEventListener('click', startDeleteSelected);
@@ -974,6 +1042,7 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
     await detectHostLocale();
     await loadConfig();
     updateDriverUi();
+    updateOperationSummary(latestJob);
     await refreshDevices();
     try {
       const res = await rpc('blacklist/job_status', {}, 10000);

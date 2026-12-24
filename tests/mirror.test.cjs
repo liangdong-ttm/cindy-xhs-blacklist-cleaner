@@ -374,3 +374,39 @@ test('detectXiaohongshuPage & createMirrorRunner auto-recover from Home -> Me ->
   assert.ok(visitedPages.includes('blacklist_list'));
   assert.ok((job.auditFrames || []).filter((f) => f.stage === 'nav_recover').length >= 5);
 });
+
+test('real video OCR regression: full-width （null） with copy-icon glyphs confirms deactivated & dynamic chat top-right Y', () => {
+  for (const rawRedId of ['小红书号：（null）口', '小红书号：（null）◎', '小红书号：（null）回', '小红书号：(null)']) {
+    const prof = parseMirrorProfileDetail([
+      line('用户已注销', 0.25, 0.145, 0.22, 0.03),
+      line(rawRedId, 0.25, 0.18, 0.25, 0.025),
+      line('关注', 0.15, 0.275, 0.18, 0.03),
+      line('发私信', 0.58, 0.275, 0.18, 0.03),
+    ]);
+    assert.equal(prof.verdict, 'CONFIRMED_DEACTIVATED', `Failed for ${rawRedId}`);
+    assert.equal(prof.signals.redIdNull, true);
+    assert.equal(prof.messageButton?.label, '发私信');
+    assert.equal(prof.directUnblockButton, null);
+  }
+
+  const chat = parseMirrorChatPage([
+    line('<', 0.04, 0.075, 0.04, 0.03),
+    line('用户已注销', 0.2, 0.075, 0.18, 0.03),
+    line('对方关注或回复你之前，只能发送1条消息', 0.15, 0.14, 0.7, 0.025),
+    line('请友善发言..', 0.1, 0.915, 0.2, 0.03),
+  ]);
+  assert.equal(chat.isChatPage, true);
+  assert.ok(chat.topRightMoreRel.y >= 0.08 && chat.topRightMoreRel.y <= 0.10);
+});
+
+test('parseMirrorConfirmDialog matches same-row button and ignores modal title text above', () => {
+  const dlg = parseMirrorConfirmDialog([
+    line('解除拉黑', 0.15, 0.43, 0.2, 0.03), // dimmed background profile button
+    line('将“魔镜”解除拉黑', 0.3, 0.67, 0.4, 0.03), // modal title
+    line('取消', 0.26, 0.725, 0.12, 0.03),
+    line('取消拉黑', 0.58, 0.725, 0.16, 0.03),
+  ]);
+  assert.equal(dlg.isDialog, true);
+  assert.equal(dlg.confirmButton?.label, '取消拉黑');
+  assert.ok(Math.abs(dlg.confirmButton.relTap.y - 0.74) < 0.02);
+});

@@ -1,10 +1,22 @@
 'use strict';
 
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const readline = require('node:readline');
 const { resolveAdbBinary, createAdbClient } = require('./adb.cjs');
 const { createRunner } = require('./runner.cjs');
 const { createMirrorClient } = require('./mirror.cjs');
 const { createMirrorRunner } = require('./mirror-runner.cjs');
+
+const GITHUB_REPO = 'liangdong-ttm/cindy-xhs-blacklist-cleaner';
+const PLUGIN_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || '1.4.0';
+  } catch {
+    return '1.4.0';
+  }
+})();
 
 let cachedAdbRunner = null;
 let cachedAdbRunnerKey = null;
@@ -288,6 +300,165 @@ async function handleRequest(request) {
       return { job: { status: 'idle', jobId: null } };
     }
     return { job: runner.stopJob() };
+  }
+
+  if (method === 'diagnostics/export') {
+    const runner = activeRunner || cachedMirrorRunner || cachedAdbRunner;
+    const job = runner ? runner.getJobStatus() : { status: 'idle', stats: {}, logs: [], auditFrames: [] };
+
+    let driverStatus = null;
+    try {
+      const drv = await resolveEffectiveDriver(params);
+      driverStatus = drv === 'iphone_mirror' ? await getMirrorStatus() : await getAdbStatus(params);
+    } catch (e) {
+      driverStatus = { error: e.message || String(e) };
+    }
+
+    let liveInspect = null;
+    if (params.captureLiveFrame !== false) {
+      try {
+        const drv = await resolveEffectiveDriver(params);
+        if (drv === 'iphone_mirror') {
+          const { runner: mRunner } = await ensureMirrorReady(false);
+          liveInspect = await mRunner.inspectScreen({ includeScreenshot: true });
+        } else {
+          const { runner: aRunner } = await getAdbRunnerAndClient(params);
+          liveInspect = await aRunner.inspectScreen({ includeScreenshot: true });
+        }
+      } catch (e) {
+        liveInspect = { error: e.message || String(e) };
+      }
+    }
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const baseDir = fs.existsSync(path.join(os.homedir(), 'Downloads'))
+      ? path.join(os.homedir(), 'Downloads')
+      : os.tmpdir();
+    const bundleDir = path.join(baseDir, `xhs-blacklist-issue-${stamp}`);
+    fs.mkdirSync(bundleDir, { recursive: true });
+
+    const savedScreenshots = [];
+    const writeDataUrl = (dataUrl, filename, label) => {
+      if (!dataUrl || typeof dataUrl !== 'string') return;
+      const m = dataUrl.match(/^data:image\/(\w+);base64,(.+)$/);
+      if (!m) return;
+      const ext = m[1] === 'png' ? 'png' : 'jpg';
+      const outPath = path.join(bundleDir, `${filename}.${ext}`);
+      fs.writeFileSync(outPath, Buffer.from(m[2], 'base64'));
+      savedScreenshots.push({ path: outPath, filename: path.basename(outPath), label });
+    };
+
+    const recentFrames = (job.auditFrames || []).slice(-4);
+    recentFrames.forEach((f, idx) => {
+      writeDataUrl(f.imageDataUrl, `0${idx + 1}_${f.stage || 'frame'}`, f.label || f.stage || '操作留痕');
+    });
+    if (liveInspect?.screenshotDataUrl) {
+      writeDataUrl(
+        liveInspect.screenshotDataUrl,
+        '99_current_screen',
+        `当前屏幕快照 (${liveInspect.detectedPage || 'unknown'})`
+      );
+    }
+
+    const stats = job.stats || {};
+    const recentLogs = (job.logs || []).slice(-25).map((l) => `[${l.at || ''}] (${l.level || 'info'}) ${l.message || ''}`);
+    const envSummary = {
+      pluginVersion: PLUGIN_VERSION,
+      platform: process.platform,
+      arch: process.arch,
+      osRelease: os.release(),
+      nodeVersion: process.version,
+      driver: driverStatus?.driver || params.driver || 'auto',
+      mirrorWindow: driverStatus?.mirror?.window || null,
+      mirrorPermissions: driverStatus?.mirror
+        ? {
+            found: driverStatus.mirror.found,
+            screenRecordingGranted: driverStatus.mirror.screenRecordingGranted,
+            accessibilityGranted: driverStatus.mirror.accessibilityGranted,
+            sckSupported: driverStatus.mirror.sckSupported,
+          }
+        : null,
+      adbDevices: driverStatus?.devices || null,
+      currentDetectedPage: liveInspect?.detectedPage || null,
+      settings: params.settings || null,
+    };
+
+    const issueTitle = `[Bug] ${job.stopReason || liveInspect?.detectedPage || '使用异常'} (v${PLUGIN_VERSION})`;
+    const markdown = [
+      `## 问题描述`,
+      `- **遇到的问题**：${params.problemSummary || '（请简述你点击了什么、原本预期什么、实际发生了什么）'}`,
+      `- **复现步骤**：`,
+      `  1. `,
+      `  2. `,
+      ``,
+      `## 本次操作统计与环境信息`,
+      `- 插件版本：\`v${PLUGIN_VERSION}\``,
+      `- 系统与运行时：\`${process.platform} ${process.arch} (${os.release()}) / Node ${process.version}\``,
+      `- 控制引擎：\`${envSummary.driver}\``,
+      `- 当前识别页面：\`${envSummary.currentDetectedPage || '未知'}\``,
+      `- 最近任务状态：\`${job.status || 'idle'}\` / 停止原因：\`${job.stopReason || '-'}\`${job.error ? ` / 错误：\`${job.error}\`` : ''}`,
+      `- 本次操作数量：扫描 \`${stats.listedTotal || 0}\` 行 · 核验 \`${stats.checked || 0}\` 人 · 确认已注销 \`${stats.deactivated || 0}\` 人 · 解除拉黑 \`${stats.unblocked || 0}\` 人 · 异常 \`${stats.errors || 0}\``,
+      params.settings
+        ? `- 当前安全设置：单批解除上限 \`${params.settings.batchRemoveLimit ?? 5}\` 人 / 单次核验上限 \`${params.settings.maxInspect ?? 30}\` 人 / 严格双信号 \`${params.settings.strictDualSignal !== false}\``
+        : `- 当前安全设置：默认配置`,
+      ``,
+      `## 附件截图清单（上传前请自行检查是否需要打码隐私昵称/头像）`,
+      ...(savedScreenshots.length > 0
+        ? savedScreenshots.map((s) => `- \`${s.filename}\` — ${s.label}`)
+        : ['- （当前无自动截屏，请手动粘贴手机/控制台截图）']),
+      ``,
+      `## 最近运行日志`,
+      '```text',
+      ...(recentLogs.length > 0 ? recentLogs : ['(暂无任务运行日志)']),
+      '```',
+      '',
+    ].join('\n');
+
+    fs.writeFileSync(path.join(bundleDir, 'issue-body.md'), markdown, 'utf8');
+    fs.writeFileSync(
+      path.join(bundleDir, 'diagnostics.json'),
+      JSON.stringify(
+        {
+          exportedAt: new Date().toISOString(),
+          repo: GITHUB_REPO,
+          env: envSummary,
+          jobSummary: {
+            jobId: job.jobId || null,
+            mode: job.mode || null,
+            status: job.status || 'idle',
+            stopReason: job.stopReason || null,
+            error: job.error || null,
+            stats,
+            metrics: job.metrics || null,
+          },
+          recentLogs,
+          savedScreenshots,
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+
+    const shortBody = markdown.slice(0, 3500);
+    const issueUrl =
+      `https://github.com/${GITHUB_REPO}/issues/new?` +
+      `title=${encodeURIComponent(issueTitle)}&body=${encodeURIComponent(shortBody)}`;
+
+    return {
+      ok: true,
+      repo: GITHUB_REPO,
+      pluginVersion: PLUGIN_VERSION,
+      bundleDir,
+      issueBodyPath: path.join(bundleDir, 'issue-body.md'),
+      diagnosticsJsonPath: path.join(bundleDir, 'diagnostics.json'),
+      savedScreenshots,
+      issueTitle,
+      issueUrl,
+      markdown,
+      env: envSummary,
+      stats,
+    };
   }
 
   const err = new Error(`Method not found: ${method}`);

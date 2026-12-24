@@ -2,6 +2,34 @@ const CHANNEL_NAME = 'xhs-blacklist-cleaner';
 const channel = new BroadcastChannel(CHANNEL_NAME);
 const processedReqs = new Map();
 
+const DEFAULT_SETTINGS = {
+  driver: 'auto',
+  batchRemoveLimit: 5,
+  maxInspect: 30,
+  scanScope: 'fast_named',
+  minDelayMs: 1500,
+  maxDelayMs: 3000,
+  adbPath: '',
+  strictDualSignal: true,
+  captureScreenshots: true,
+  skipCachedActive: true,
+};
+
+async function loadSavedSettings() {
+  try {
+    const res = await fetch('/kv');
+    if (res && res.ok) {
+      const data = await res.json();
+      if (data && typeof data === 'object') {
+        return { ...DEFAULT_SETTINGS, ...data };
+      }
+    }
+  } catch {
+    // Fallback to defaults if /kv is unavailable
+  }
+  return { ...DEFAULT_SETTINGS };
+}
+
 function pruneProcessed() {
   const cutoff = Date.now() - 120000;
   for (const [id, ts] of processedReqs.entries()) {
@@ -41,7 +69,10 @@ channel.onmessage = async function (event) {
 
   try {
     const timeoutMs =
-      data.method === 'blacklist/inspect_screen' || data.method === 'driver/status' || data.method === 'mirror/status'
+      data.method === 'blacklist/inspect_screen' ||
+      data.method === 'driver/status' ||
+      data.method === 'mirror/status' ||
+      data.method === 'diagnostics/export'
         ? 60000
         : 30000;
     const result = await callWorker(data.method, data.params, { timeoutMs });
@@ -62,17 +93,32 @@ cindy.onHostMessage(async function (msg) {
 
   const args = msg.args || {};
   try {
+    const saved = await loadSavedSettings();
+
     if (msg.tool === 'xhs_blacklist_device_status') {
       const result = await callWorker(
         'driver/status',
         {
-          driver: args.driver || 'auto',
-          adbPath: args.adbPath || '',
+          driver: args.driver || saved.driver || 'auto',
+          adbPath: args.adbPath || saved.adbPath || '',
           serial: args.serial || '',
         },
         { callId: msg.callId, timeoutMs: 45000 }
       );
-      await cindy.send({ type: 'tool-result', callId: msg.callId, ok: true, result });
+      await cindy.send({
+        type: 'tool-result',
+        callId: msg.callId,
+        ok: true,
+        result: {
+          ...result,
+          effectiveSettings: {
+            batchRemoveLimit: saved.batchRemoveLimit,
+            maxInspect: saved.maxInspect,
+            scanScope: saved.scanScope,
+            strictDualSignal: saved.strictDualSignal,
+          },
+        },
+      });
       return;
     }
 
@@ -80,12 +126,12 @@ cindy.onHostMessage(async function (msg) {
       const result = await callWorker(
         'blacklist/inspect_screen',
         {
-          driver: args.driver || 'auto',
-          adbPath: args.adbPath || '',
+          driver: args.driver || saved.driver || 'auto',
+          adbPath: args.adbPath || saved.adbPath || '',
           serial: args.serial || '',
           includeScreenshot: false,
           includeXml: Boolean(args.includeXml),
-          strictDualSignal: args.strictDualSignal !== false,
+          strictDualSignal: args.strictDualSignal !== undefined ? Boolean(args.strictDualSignal) : saved.strictDualSignal !== false,
         },
         { callId: msg.callId, timeoutMs: 45000 }
       );
@@ -95,26 +141,84 @@ cindy.onHostMessage(async function (msg) {
 
     if (msg.tool === 'xhs_blacklist_run_batch') {
       const mode = args.mode === 'clean' ? 'clean' : 'scan';
-      const scanScope = args.scanScope === 'full' ? 'full' : 'fast_named';
-      const maxInspect = Math.max(1, Math.min(30, Number(args.maxInspect || 10)));
-      const batchRemoveLimit = Math.max(1, Math.min(20, Number(args.batchRemoveLimit || 10)));
+      const scanScope = args.scanScope === 'full' || args.scanScope === 'fast_named'
+        ? args.scanScope
+        : (saved.scanScope === 'full' ? 'full' : 'fast_named');
+      const maxInspect = Math.max(1, Math.min(50, Number(args.maxInspect || saved.maxInspect || 30)));
+      const batchRemoveLimit = Math.max(1, Math.min(50, Number(args.batchRemoveLimit || saved.batchRemoveLimit || 5)));
+      const strictDualSignal = args.strictDualSignal !== undefined
+        ? Boolean(args.strictDualSignal)
+        : saved.strictDualSignal !== false;
+
       const result = await callWorker(
         'blacklist/run_batch',
         {
-          driver: args.driver || 'auto',
-          adbPath: args.adbPath || '',
+          driver: args.driver || saved.driver || 'auto',
+          adbPath: args.adbPath || saved.adbPath || '',
           serial: args.serial || '',
           mode,
           scanScope,
-          captureScreenshots: false,
+          captureScreenshots: saved.captureScreenshots !== false,
           maxInspect,
           batchRemoveLimit,
-          strictDualSignal: args.strictDualSignal !== false,
-          minDelayMs: Number(args.minDelayMs || 1500),
-          maxDelayMs: Number(args.maxDelayMs || 3000),
-          cachedActiveKeys: Array.isArray(args.cachedActiveKeys) ? args.cachedActiveKeys : [],
+          strictDualSignal,
+          minDelayMs: Number(args.minDelayMs || saved.minDelayMs || 1500),
+          maxDelayMs: Number(args.maxDelayMs || saved.maxDelayMs || 3000),
+          cachedActiveKeys: Array.isArray(args.cachedActiveKeys)
+            ? args.cachedActiveKeys
+            : (saved.skipCachedActive !== false && Array.isArray(saved.cachedActiveKeys) ? saved.cachedActiveKeys : []),
         },
         { callId: msg.callId, timeoutMs: 120000, maxTotalMs: 300000 }
+      );
+
+      const job = result && result.job ? result.job : {};
+      const st = job.stats || {};
+      const operationSummary = {
+        mode,
+        listedCount: st.listedTotal || 0,
+        checkedCount: st.checked || 0,
+        maxInspect,
+        deactivatedCount: st.deactivated || 0,
+        unblockedCount: st.unblocked || 0,
+        batchRemoveLimit,
+        errorsCount: st.errors || 0,
+        stopReason: job.stopReason || null,
+        progressText:
+          `本轮操作数量：扫描 ${st.listedTotal || 0} 行 · 核验详情 ${st.checked || 0}/${maxInspect} 人 · 确认已注销 ${st.deactivated || 0} 人 · 实际解除拉黑 ${st.unblocked || 0}/${batchRemoveLimit} 人 · 异常 ${st.errors || 0}` +
+          (job.stopReason ? `（${job.stopReason}）` : ''),
+      };
+
+      await cindy.send({
+        type: 'tool-result',
+        callId: msg.callId,
+        ok: true,
+        result: {
+          ...result,
+          operationSummary,
+        },
+      });
+      return;
+    }
+
+    if (msg.tool === 'xhs_blacklist_collect_diagnostics') {
+      const result = await callWorker(
+        'diagnostics/export',
+        {
+          driver: args.driver || saved.driver || 'auto',
+          adbPath: args.adbPath || saved.adbPath || '',
+          serial: args.serial || '',
+          problemSummary: args.problemSummary || '',
+          captureLiveFrame: args.captureLiveFrame !== false,
+          settings: {
+            driver: saved.driver,
+            batchRemoveLimit: saved.batchRemoveLimit,
+            maxInspect: saved.maxInspect,
+            scanScope: saved.scanScope,
+            strictDualSignal: saved.strictDualSignal,
+            captureScreenshots: saved.captureScreenshots,
+          },
+        },
+        { callId: msg.callId, timeoutMs: 60000 }
       );
       await cindy.send({ type: 'tool-result', callId: msg.callId, ok: true, result });
       return;

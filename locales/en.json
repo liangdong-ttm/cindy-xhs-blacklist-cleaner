@@ -1,13 +1,13 @@
 {
   "name": "XHS Blacklist Cleaner",
-  "description": "Dual-engine (macOS iPhone Mirroring + Android ADB) Xiaohongshu blacklist cleaner: verify deactivated profiles with screenshot evidence and unblock selected accounts via chat settings.",
-  "whenToUse": "When the user wants to clean up their Xiaohongshu blacklist via iPhone Mirroring or Android ADB, generate a visual report of deactivated accounts, or unblock cancelled users",
+  "description": "Dual-engine (macOS iPhone Mirroring + Android ADB) Xiaohongshu blacklist cleaner with configurable per-batch safety caps (default 5), red-crosshair visual audit trail, and built-in GitHub Issue feedback assistant.",
+  "whenToUse": "When the user wants to clean up their Xiaohongshu blacklist via iPhone Mirroring or Android ADB, check per-batch limits, generate a visual report of deactivated accounts, unblock cancelled users, or export diagnostics to report an issue",
   "panel": {
     "title": "XHS Blacklist Cleaner"
   },
   "tools": {
     "xhs_blacklist_device_status": {
-      "description": "Check macOS iPhone Mirroring window & Screen Recording/Accessibility permissions, or check local adb and connected Android devices/emulators.",
+      "description": "Check macOS iPhone Mirroring window & Screen Recording/Accessibility permissions, or check local adb and connected Android devices/emulators, along with active safety limits.",
       "parameters": {
         "/properties/driver": {
           "title": "Control driver",
@@ -49,7 +49,7 @@
       }
     },
     "xhs_blacklist_run_batch": {
-      "description": "Run a bounded read-only scan or safe unblock batch (via Message -> Chat Settings -> Blacklist switch OFF) on Xiaohongshu.",
+      "description": "Run a bounded read-only scan or safe unblock batch (via Message -> Chat Settings -> Blacklist switch OFF) using the plugin Settings safety cap (default 5 unblocks per batch) and returning explicit per-batch operation counts.",
       "parameters": {
         "/properties/driver": {
           "title": "Control driver",
@@ -65,11 +65,11 @@
         },
         "/properties/maxInspect": {
           "title": "Max users to inspect",
-          "description": "1–30 per tool call; use the plugin console panel for large 1,500-user screenshot reports."
+          "description": "Optional. Defaults to Plugin Settings (default 30)."
         },
         "/properties/batchRemoveLimit": {
           "title": "Max unblocks per batch",
-          "description": "1–20 in clean mode before pausing to reduce risk control."
+          "description": "Optional. Defaults to Plugin Settings (default 5, range 1–50) to prevent mistakes or risk control."
         },
         "/properties/strictDualSignal": {
           "title": "Strict dual-signal verification",
@@ -78,6 +78,31 @@
         "/properties/serial": {
           "title": "Device serial",
           "description": "Optional (Android ADB only) target device serial."
+        },
+        "/properties/adbPath": {
+          "title": "Custom adb path",
+          "description": "Optional (Android ADB only)."
+        }
+      }
+    },
+    "xhs_blacklist_collect_diagnostics": {
+      "description": "Export a sanitized diagnostics bundle (environment, operation counts, recent logs, audit & live screenshots, plus a pre-filled GitHub Issue template and URL) for bug reporting.",
+      "parameters": {
+        "/properties/problemSummary": {
+          "title": "Problem summary",
+          "description": "Optional summary of what went wrong to pre-fill in the GitHub Issue template."
+        },
+        "/properties/captureLiveFrame": {
+          "title": "Include live screen snapshot",
+          "description": "Default true: capture current screen into the local diagnostics folder."
+        },
+        "/properties/driver": {
+          "title": "Control driver",
+          "description": "Optional. auto, iphone_mirror, or adb."
+        },
+        "/properties/serial": {
+          "title": "Device serial",
+          "description": "Optional (Android ADB only)."
         },
         "/properties/adbPath": {
           "title": "Custom adb path",

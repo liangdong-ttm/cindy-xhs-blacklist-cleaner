@@ -33,7 +33,15 @@ const RISK_PATTERNS = [
 ];
 
 const RED_ID_PREFIX_RE = /小红书号\s*[：:]\s*(.*)$/i;
-const RED_ID_NULL_VALUE_RE = /^(\(null\)|null|none|undefined|无|空|-+)$/i;
+const RED_ID_NULL_VALUE_RE = /^([(（]\s*null\s*[)）]|null|none|undefined|无|空|-+)$/i;
+const RED_ID_NULL_ANY_RE = /[(（]\s*null\s*[)）]/i;
+
+function normalizeRedIdValue(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/[\s口◎回□▢▫○◯]+$/g, '')
+    .trim();
+}
 
 let compiledBinPath = null;
 let compilePromise = null;
@@ -275,18 +283,18 @@ function parseMirrorProfileDetail(lines, options = {}) {
     if (m) {
       redIdFound = true;
       redIdRawText = l.text;
-      const val = String(m[1] || '').trim();
+      const val = normalizeRedIdValue(m[1]);
       if (val) {
         redIdValue = val;
-        if (RED_ID_NULL_VALUE_RE.test(val) || /\(null\)/i.test(val)) {
+        if (RED_ID_NULL_VALUE_RE.test(val) || RED_ID_NULL_ANY_RE.test(val)) {
           redIdNull = true;
         }
       } else if (topLines[i + 1]) {
         const sib = topLines[i + 1];
         if (Math.abs(sib.relCy - l.relCy) < 0.03) {
-          redIdValue = String(sib.text || '').trim();
+          redIdValue = normalizeRedIdValue(sib.text);
           redIdRawText = `${l.text} ${sib.text}`;
-          if (RED_ID_NULL_VALUE_RE.test(redIdValue)) redIdNull = true;
+          if (RED_ID_NULL_VALUE_RE.test(redIdValue) || RED_ID_NULL_ANY_RE.test(redIdValue)) redIdNull = true;
         }
       }
       break;
@@ -294,7 +302,7 @@ function parseMirrorProfileDetail(lines, options = {}) {
   }
 
   if (!redIdFound) {
-    const nullLine = topLines.find((l) => /\(null\)/i.test(l.text));
+    const nullLine = topLines.find((l) => RED_ID_NULL_ANY_RE.test(l.text));
     if (nullLine) {
       redIdFound = true;
       redIdNull = true;
@@ -547,10 +555,16 @@ function detectXiaohongshuPage(lines, options = {}) {
 }
 
 function parseMirrorChatPage(lines) {
-  const hasChatCue = (lines || []).some((l) => /(请友善发言|只能发送1条消息|打个招呼|发消息)/.test(String(l.text || '')));
+  const all = lines || [];
+  const hasChatCue = all.some((l) => /(请友善发言|只能发送1条消息|打个招呼|发消息)/.test(String(l.text || '')));
+  // Dynamically align top-right "..." Y with the nav header (< or title) so it adapts to any iPhone bezel / aspect ratio
+  const navAnchor = all.find(
+    (l) => l.relCy >= 0.06 && l.relCy <= 0.16 && (/^[<＜‹]$/.test(String(l.text || '').trim()) || (l.relLeft >= 0.12 && l.relLeft <= 0.60 && !/^\d{1,2}:\d{2}$/.test(String(l.text || '').trim())))
+  );
+  const topY = navAnchor ? navAnchor.relCy : 0.122;
   return {
     isChatPage: hasChatCue,
-    topRightMoreRel: { x: 0.925, y: 0.122 },
+    topRightMoreRel: { x: 0.925, y: topY },
   };
 }
 

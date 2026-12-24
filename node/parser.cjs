@@ -34,7 +34,7 @@ const CONFIRM_ACTION_RE = /^(取消拉黑|解除拉黑|移出黑名单|移除黑
 const CANCEL_ACTION_RE = /^(取消|暂不|不了|保留|算了|关闭|Cancel|No)$/i;
 
 const RED_ID_PREFIX_RE = /小红书号\s*[：:]\s*(.*)$/i;
-const RED_ID_NULL_VALUE_RE = /^(\(null\)|null|none|undefined|无|空|-+)$/i;
+const RED_ID_NULL_VALUE_RE = /^([(（]\s*null\s*[)）]|null|none|undefined|无|空|-+)$/i;
 
 function decodeXmlEntities(str) {
   if (!str) return '';
