@@ -629,10 +629,16 @@ function createMacAppRunner(macClient, opts = {}) {
     const mode = rawMode === 'clean' || rawMode === 'delete_selected' ? rawMode : 'precheck';
     const isReadOnlyPrecheck = mode === 'precheck';
     const scanScope = params.scanScope === 'full' ? 'full' : 'fast_named';
-    // Mac Xiaohongshu resets the blacklist back to Page 1 (Row #1) on EVERY return from a profile!
-    // Therefore, fast_named precheck defaults to a SINGLE uninterrupted top-to-bottom list pass (0 profile clicks, 0 top-resets, O(N) speed),
-    // while strict dual-signal verification is STILL hard-enforced right before unblocking in delete_selected/clean!
-    const listOnlyPrecheck = isReadOnlyPrecheck && scanScope === 'fast_named' && params.verifyProfilesInPrecheck !== true;
+    // Two-phase Mac precheck:
+    //   Phase 1: Single uninterrupted top-to-bottom list scan (0 profile clicks on normal users, 0 top-resets, exact listedTotal).
+    //   Phase 2: Automatically click into every "用户已注销" candidate profile (default ON unless verifyProfilesInPrecheck === false)
+    //            to strictly verify dual-signal (用户已注销 + 小红书号：(null)) and capture profile screenshots (read-only, 0 unblocks)!
+    const twoPhasePrecheck = isReadOnlyPrecheck && scanScope === 'fast_named';
+    const listOnlyPrecheck = twoPhasePrecheck;
+    const verifyCandidatesInPhase2 = twoPhasePrecheck && params.verifyProfilesInPrecheck !== false;
+    const phase2Candidates = [];
+    let pendingPhase2 = false;
+    let phase1StopReason = null;
     const captureScreenshots = params.captureScreenshots !== false;
     const maxInspect = Math.max(1, Math.min(1500, Number(params.maxInspect || 200)));
     const batchRemoveLimit = Math.max(1, Math.min(50, Number(params.batchRemoveLimit || 5)));
@@ -673,7 +679,9 @@ function createMacAppRunner(macClient, opts = {}) {
       job,
       'info',
       listOnlyPrecheck
-        ? `[Mac 版小红书 · 单趟零回顶预检查（只读零删除）] 一趟扫完黑名单全部条目并提取「用户已注销」候选与位置锚点（清理前自动双信号复核）`
+        ? (verifyCandidatesInPhase2
+            ? `[Mac 版小红书 · 两阶段预检查（只读零删除）] 阶段 1/2：单趟零回顶扫全表定位「用户已注销」候选；阶段 2/2：自动逐个进详情页核验双信号（用户已注销 + 小红书号：(null)）并截图留痕`
+            : `[Mac 版小红书 · 单趟零回顶预检查（只读零删除）] 一趟扫完黑名单全部条目并提取「用户已注销」候选与位置锚点（清理前自动双信号复核）`)
         : isReadOnlyPrecheck
         ? `[Mac 版小红书 · 预检查模式（只读零删除）] 开始提取黑名单数据与已注销核对清单（范围：${scanScope === 'fast_named' ? '极速精准' : '全量核验'}，上限 ${maxInspect} 人）`
         : mode === 'delete_selected'
@@ -919,8 +927,9 @@ function createMacAppRunner(macClient, opts = {}) {
             continue;
           }
 
-          // Single-pass zero-reset precheck: collect every "用户已注销" row with list screenshot + neighbor anchor WITHOUT clicking into profile
-          // (avoids Mac Xiaohongshu's forced jump-back-to-Row-#1 reload on every Back!). Dual-signal is strictly verified before unblocking!
+          // Phase 1 of two-phase precheck: record every "用户已注销" row with list screenshot + neighbor anchor WITHOUT clicking yet
+          // (avoids Mac Xiaohongshu's forced jump-back-to-Row-#1 reload during full-list scanning!).
+          // Right after Phase 1 reaches the bottom, Phase 2 automatically clicks into each candidate profile for strict dual-signal verification!
           if (listOnlyPrecheck && row.listLooksDeactivated) {
             visitedInRun.add(row.rowKey);
             uniqueListedKeys.add(row.rowKey);
@@ -930,6 +939,7 @@ function createMacAppRunner(macClient, opts = {}) {
             if (captureScreenshots) {
               listRowShot = await grabShot({ cropRel: row.cropRel, maxWidth: 380, quality: 0.68 });
             }
+            const itemIndex = job.items.length;
             job.items.push({
               orderIndex: orderCounter++,
               rowKey: row.rowKey,
@@ -945,10 +955,20 @@ function createMacAppRunner(macClient, opts = {}) {
               proofShots: [],
               actionTaken: 'pending_review',
             });
+            phase2Candidates.push({
+              itemIndex,
+              rowKey: row.rowKey,
+              displayName: row.displayName,
+              anchor: row.anchor,
+              locationHint: row.locationHint,
+              listScreenshot: listRowShot,
+            });
             pushLog(
               job,
-              'success',
-              `[预检查·单趟零回顶] 发现疑似已注销：「${row.displayName}」（${row.locationHint || ''}）— 未删除，解除前将自动进详情页双信号复核`
+              'info',
+              verifyCandidatesInPhase2
+                ? `[预检查·阶段1/2] 发现「用户已注销」候选（第 ${phase2Candidates.length} 个 · ${row.locationHint || ''}），扫完列表后将自动进详情页核验双信号`
+                : `[预检查·单趟零回顶] 发现疑似已注销：「${row.displayName}」（${row.locationHint || ''}）— 未删除，解除前将自动进详情页双信号复核`
             );
             continue;
           }
@@ -1005,12 +1025,17 @@ function createMacAppRunner(macClient, opts = {}) {
               break;
             }
 
-            job.status = 'completed';
-            job.stopReason = scrollCount >= maxScrolls ? 'MAX_SCROLLS_REACHED' : 'END_OF_LIST';
+            phase1StopReason = scrollCount >= maxScrolls ? 'MAX_SCROLLS_REACHED' : 'END_OF_LIST';
+            if (verifyCandidatesInPhase2 && phase2Candidates.length > 0 && !job.stopRequested) {
+              pendingPhase2 = true;
+            } else {
+              job.status = 'completed';
+              job.stopReason = phase1StopReason;
+            }
             pushLog(
               job,
               'info',
-              `已扫描至黑名单底部（共去重浏览 ${job.stats.listedTotal} 条，发现已注销 ${job.stats.deactivated} 人 · 滚动 ${scrollCount} 次 · 跳行告警 ${job._debug.overlapZeroGaps} 次 · 慢分页等待 ${job._debug.paginationWaits} 次）`
+              `已扫描至黑名单底部（共去重浏览 ${job.stats.listedTotal} 条，发现已注销候选 ${job.stats.deactivated} 人 · 滚动 ${scrollCount} 次 · 跳行告警 ${job._debug.overlapZeroGaps} 次 · 慢分页等待 ${job._debug.paginationWaits} 次）`
             );
             break;
           }
@@ -1285,6 +1310,346 @@ function createMacAppRunner(macClient, opts = {}) {
         }
         await clickBack(profile.backButton);
         await sleep(320);
+      }
+
+      // Phase 2 of Two-Phase Precheck:
+      // After Phase 1 completes a single zero-reset pass over the entire list (locking exact listedTotal),
+      // automatically click into each "用户已注销" candidate profile (up to maxInspect) to verify strict dual-signal
+      // (用户已注销 + 小红书号：(null)) and capture profile screenshots — strictly read-only, ZERO unblocks!
+      if (
+        pendingPhase2 &&
+        verifyCandidatesInPhase2 &&
+        phase2Candidates.length > 0 &&
+        !job.stopRequested &&
+        job.status === 'running'
+      ) {
+        const toVerify = phase2Candidates.slice(0, maxInspect);
+        const pendingMap = new Map(toVerify.map((c) => [c.rowKey, c]));
+        let p2Scrolls = 0;
+        let p2SameScreen = 0;
+        let p2PrevSig = '';
+        let p2TopRetryDone = false;
+        let p2VerifiedSeq = 0;
+        const p2MaxScrolls = Math.max(80, maxScrolls * 2);
+
+        pushLog(
+          job,
+          'info',
+          `[预检查·阶段2/2] 扫表完成（共 ${job.stats.listedTotal} 人），开始逐个点进 ${toVerify.length} 个「用户已注销」候选详情页核验双信号（用户已注销 + 小红书号：(null)）与留痕截图（只读零删除）...`
+        );
+        recordTrace(
+          job,
+          { event: 'phase2_start', candidateCount: toVerify.length, listedTotal: job.stats.listedTotal },
+          `PHASE2_START candidates=${toVerify.length} listed=${job.stats.listedTotal}`
+        );
+
+        while (pendingMap.size > 0 && !job.stopRequested && p2Scrolls < p2MaxScrolls) {
+          const nav = await navigateToBlacklist(params, job, 6);
+          if (nav.stopped) { job.status = 'stopped'; job.stopReason = 'USER_STOPPED'; break; }
+          if (nav.risk) { job.status = 'stopped'; job.stopReason = 'RISK_CONTROL_DETECTED'; break; }
+          if (!nav.ok) {
+            pushLog(job, 'warn', `[预检查·阶段2/2] 返回黑名单失败：${nav.message || nav.reason}`);
+            break;
+          }
+
+          const snap = await macClient.inspect({ includeShot: false });
+          if (!snap.ok) {
+            await sleep(450);
+            continue;
+          }
+          const rawInfo = parseMacBlacklistRows(snap.nodes || [], params);
+          if (!rawInfo.isBlacklistPage) {
+            await sleep(450);
+            continue;
+          }
+          if (rawInfo.rows.length === 0) {
+            await sleep(600);
+            continue;
+          }
+
+          const resolvedRows = tracker.resolveScreen(rawInfo.rows, { readOnly: true });
+          const meta = tracker.getLastMatchMeta();
+
+          // Prefer verifying any candidate already visible on the current screen (0 extra scroll!)
+          const hitRow = resolvedRows.find((r) => r.rowKey && pendingMap.has(r.rowKey));
+          if (hitRow) {
+            p2SameScreen = 0;
+            p2PrevSig = '';
+            const cand = pendingMap.get(hitRow.rowKey);
+            pendingMap.delete(hitRow.rowKey);
+            p2VerifiedSeq++;
+            job.currentTarget = { rowKey: cand.rowKey, displayName: cand.displayName, locationHint: cand.locationHint };
+
+            const proofShots = [];
+            if (captureScreenshots) {
+              const tapFullShot = await grabShot({
+                markerRel: [hitRow.relTap.x, hitRow.relTap.y],
+                maxWidth: 360,
+                quality: 0.65,
+              });
+              pushAuditFrame(
+                job,
+                {
+                  stage: 'tap_row',
+                  label: `[双信号核验 ${p2VerifiedSeq}/${toVerify.length}] 点击「${cand.displayName}」（${cand.locationHint || ''}）`,
+                  rowKey: cand.rowKey,
+                  displayName: cand.displayName,
+                  tapRel: hitRow.relTap,
+                  imageDataUrl: tapFullShot,
+                },
+                proofShots
+              );
+            }
+
+            await macClient.clickAbs(hitRow.absTap.x, hitRow.absTap.y);
+            await sleep(380);
+
+            let loaded = await waitForAxCondition(
+              (nodes) => {
+                const prof = parseMacProfileDetail(nodes, params);
+                return { ready: prof.pageType === 'profile_detail', profile: prof };
+              },
+              params,
+              job,
+              1800,
+              captureScreenshots
+            );
+            if (!loaded.stopped && !loaded.risk && loaded.match?.profile?.verdict === 'STILL_ON_LIST') {
+              await macClient.clickAbs(hitRow.absTap.x + 30, hitRow.absTap.y);
+              await sleep(400);
+              loaded = await waitForAxCondition(
+                (nodes) => {
+                  const prof = parseMacProfileDetail(nodes, params);
+                  return { ready: prof.pageType === 'profile_detail', profile: prof };
+                },
+                params,
+                job,
+                2400,
+                captureScreenshots
+              );
+            }
+
+            if (loaded.stopped) { job.status = 'stopped'; job.stopReason = 'USER_STOPPED'; break; }
+            if (loaded.risk) {
+              job.status = 'stopped';
+              job.stopReason = 'RISK_CONTROL_DETECTED';
+              pushLog(job, 'error', `[预检查·阶段2/2] 详情页触发风控「${loaded.risk.matchedText}」，已停机`);
+              break;
+            }
+
+            const profile = loaded.match?.profile;
+            const rec = job.items[cand.itemIndex];
+            if (!profile || profile.pageType !== 'profile_detail') {
+              job.stats.errors++;
+              job.stats.deactivated = Math.max(0, job.stats.deactivated - 1);
+              if (rec) {
+                rec.verdict = 'LOAD_TIMEOUT';
+                rec.reason = 'LOAD_TIMEOUT';
+                rec.proofShots = proofShots;
+                rec.actionTaken = 'skipped';
+              }
+              await navigateToBlacklist(params, job, 6);
+              continue;
+            }
+
+            job.stats.checked++;
+            let profileShot = null;
+            if (captureScreenshots) {
+              profileShot = await grabShot({ cropRel: profile.headerCropRel, maxWidth: 420, quality: 0.68 });
+              const fullProfShot = await grabShot({ maxWidth: 360, quality: 0.65 });
+              const verdictLabel =
+                profile.verdict === 'CONFIRMED_DEACTIVATED'
+                  ? '确认已注销（双信号）'
+                  : profile.verdict === 'SUSPECTED_REVIEW'
+                  ? '单信号待核对'
+                  : '活跃/防伪装拦截';
+              pushAuditFrame(
+                job,
+                {
+                  stage: 'profile_verified',
+                  label: `[双信号核验 ${p2VerifiedSeq}/${toVerify.length}] ${cand.displayName} → ${verdictLabel}`,
+                  rowKey: cand.rowKey,
+                  displayName: cand.displayName,
+                  imageDataUrl: fullProfShot,
+                },
+                proofShots
+              );
+            }
+
+            if (profile.verdict === 'CONFIRMED_DEACTIVATED') {
+              if (rec) {
+                rec.verdict = 'CONFIRMED_DEACTIVATED';
+                rec.reason = profile.reason;
+                rec.signals = profile.signals;
+                rec.profileScreenshot = profileShot;
+                rec.proofShots = proofShots;
+                rec.actionTaken = 'pending_review';
+              }
+              pushLog(
+                job,
+                'success',
+                `[预检查·双信号确认 ${p2VerifiedSeq}/${toVerify.length}] ✅ 确认已注销：「${cand.displayName}」（${cand.locationHint || ''} · ${profile.signals?.redIdRawText || '小红书号：(null)'}）— 只读未删除`
+              );
+            } else if (profile.verdict === 'SUSPECTED_REVIEW') {
+              job.stats.deactivated = Math.max(0, job.stats.deactivated - 1);
+              job.stats.suspected++;
+              if (rec) {
+                rec.verdict = 'SUSPECTED_REVIEW';
+                rec.reason = profile.reason;
+                rec.signals = profile.signals;
+                rec.profileScreenshot = profileShot;
+                rec.proofShots = proofShots;
+                rec.actionTaken = 'needs_review';
+              }
+              pushLog(
+                job,
+                'warn',
+                `[预检查·单信号保护 ${p2VerifiedSeq}/${toVerify.length}] ⚠️ 仅命中单信号，移入待人工核对：「${cand.displayName}」（${profile.reason}）`
+              );
+            } else {
+              job.stats.deactivated = Math.max(0, job.stats.deactivated - 1);
+              job.stats.active++;
+              seenActiveKeys.add(cand.rowKey);
+              job.newActiveKeys.push(cand.rowKey);
+              if (rec) {
+                rec.verdict = 'ACTIVE';
+                rec.reason = profile.reason;
+                rec.signals = profile.signals;
+                rec.profileScreenshot = profileShot;
+                rec.proofShots = proofShots;
+                rec.actionTaken = 'kept';
+              }
+              pushLog(
+                job,
+                'warn',
+                `[预检查·防伪装拦截 ${p2VerifiedSeq}/${toVerify.length}] 🛡️ 「${cand.displayName}」（${cand.locationHint || ''}）存在真实小红书号 ${profile.signals?.redIdValue || ''}，已排除出已注销名单！`
+              );
+            }
+
+            recordTrace(
+              job,
+              {
+                event: 'phase2_verified',
+                seq: p2VerifiedSeq,
+                total: toVerify.length,
+                rowKey: cand.rowKey,
+                verdict: profile.verdict,
+                reason: profile.reason,
+                redIdValue: profile.signals?.redIdValue || null,
+              },
+              `P2#${p2VerifiedSeq}/${toVerify.length} ${profile.verdict} redId=${profile.signals?.redIdValue || 'none'}`
+            );
+
+            await clickBack(profile.backButton);
+            await sleep(420);
+            if (pendingMap.size > 0) {
+              await waitForAxCondition(
+                (nodes) => {
+                  const backInfo = parseMacBlacklistRows(nodes, params);
+                  return { ready: backInfo.isBlacklistPage && backInfo.rows.length > 0 };
+                },
+                params,
+                job,
+                2600,
+                false
+              );
+            }
+            continue;
+          }
+
+          // Not on current screen -> fast-forward seek toward the nearest remaining candidate!
+          const curIdx = meta.earlierStart >= 0 ? meta.earlierStart : (resolvedRows[0]?.anchor?.globalIndex ?? 0);
+          const curEndIdx = curIdx + resolvedRows.length;
+          const remainingIndices = Array.from(pendingMap.values())
+            .map((c) => c.anchor?.globalIndex ?? 0)
+            .sort((a, b) => a - b);
+          const belowIndices = remainingIndices.filter((idx) => idx >= curIdx);
+
+          if (belowIndices.length === 0) {
+            if (!p2TopRetryDone) {
+              p2TopRetryDone = true;
+              await scrollBackToTop(params, job, 45);
+              p2SameScreen = 0;
+              p2PrevSig = '';
+              continue;
+            }
+            break;
+          }
+
+          const rawNameSig = (rawInfo.rows || []).map((r) => r.displayName).join('|');
+          if (rawNameSig && rawNameSig === p2PrevSig && !rawInfo.isLoading) p2SameScreen++;
+          else if (rawNameSig !== p2PrevSig) p2SameScreen = 0;
+          p2PrevSig = rawNameSig;
+
+          if (p2SameScreen >= 3) {
+            if (!p2TopRetryDone) {
+              p2TopRetryDone = true;
+              pushLog(job, 'info', `[预检查·阶段2/2] 已到底部仍有 ${pendingMap.size} 个候选未核验，自动回顶补检一次...`);
+              await scrollBackToTop(params, job, 45);
+              p2SameScreen = 0;
+              p2PrevSig = '';
+              continue;
+            }
+            pushLog(
+              job,
+              'warn',
+              `[预检查·阶段2/2] 剩余 ${pendingMap.size} 个候选未能重新定位（仍保留在清单中，解除前会自动复核）`
+            );
+            break;
+          }
+
+          const nextTargetIdx = belowIndices[0];
+          const gap = nextTargetIdx - curEndIdx;
+          if (p2SameScreen === 1 || (curIdx === 0 && rawInfo.rows.length <= 12 && gap > 10)) {
+            await macClient.scroll(-68, 20);
+            p2Scrolls++;
+            job.stats.scrolls = scrollCount + p2Scrolls;
+            await waitForScrollArrival(job, params, rawNameSig, {
+              minSettleMs: 1200,
+              maxWaitMs: 3200,
+              spinnerExtraMs: 3000,
+            });
+          } else if (p2SameScreen >= 2) {
+            await macClient.scroll(-68, 20);
+            await sleep(240);
+            await macClient.scroll(-68, 20);
+            p2Scrolls++;
+            job.stats.scrolls = scrollCount + p2Scrolls;
+            await waitForScrollArrival(job, params, rawNameSig, {
+              minSettleMs: 1600,
+              maxWaitMs: 4000,
+              spinnerExtraMs: 3000,
+            });
+          } else if (gap > 16) {
+            await macClient.scroll(-48, 12);
+            p2Scrolls++;
+            job.stats.scrolls = scrollCount + p2Scrolls;
+            await waitForScrollArrival(job, params, rawNameSig, {
+              minSettleMs: 700,
+              maxWaitMs: 1800,
+              spinnerExtraMs: 3000,
+            });
+          } else {
+            await macClient.scroll(-28, 12);
+            p2Scrolls++;
+            job.stats.scrolls = scrollCount + p2Scrolls;
+            await waitForScrollArrival(job, params, rawNameSig, {
+              minSettleMs: 950,
+              maxWaitMs: 2200,
+              spinnerExtraMs: 3000,
+            });
+          }
+        }
+
+        pushLog(
+          job,
+          'success',
+          `[预检查·完成] 两阶段核验结束：全表去重 ${job.stats.listedTotal} 人 · 进详情双信号核验 ${job.stats.checked} 人 · 确认已注销 ${job.stats.deactivated} 人 · 待核对 ${job.stats.suspected} 人 · 实际解除拉黑 0 人（只读零删除）`
+        );
+        if (job.status === 'running') {
+          job.status = job.stopRequested ? 'stopped' : 'completed';
+          job.stopReason = job.stopRequested ? 'USER_STOPPED' : (phase1StopReason || 'END_OF_LIST');
+        }
       }
 
       if (job.stopRequested && job.status === 'running') {

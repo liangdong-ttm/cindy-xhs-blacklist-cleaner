@@ -10,6 +10,7 @@ const { createMirrorClient } = require('./mirror.cjs');
 const { createMirrorRunner } = require('./mirror-runner.cjs');
 const { createMacAppClient } = require('./mac-app.cjs');
 const { createMacAppRunner } = require('./mac-app-runner.cjs');
+const { saveAuditReportHtml } = require('./report-html.cjs');
 
 const GITHUB_REPO = 'liangdong-ttm/cindy-xhs-blacklist-cleaner';
 const PLUGIN_VERSION = (() => {
@@ -336,6 +337,20 @@ async function handleRequest(request) {
     const runner = activeRunner || cachedMacRunner || cachedMirrorRunner || cachedAdbRunner;
     if (!runner) return { job: { status: 'idle', jobId: null } };
     return { job: runner.stopJob() };
+  }
+
+  if (method === 'report/export_html') {
+    const runner = activeRunner || cachedMacRunner || cachedMirrorRunner || cachedAdbRunner;
+    const job = runner ? runner.getJobStatus() : null;
+    if (!job || !job.jobId) {
+      return { ok: false, error: 'NO_JOB_TO_EXPORT' };
+    }
+    const saved = saveAuditReportHtml(job, {
+      driver: params.driver || 'mac_app',
+      pluginVersion: PLUGIN_VERSION,
+      outputDir: params.outputDir || '',
+    });
+    return { ok: true, reportHtmlPath: saved.filePath, bytes: saved.bytes };
   }
 
   if (method === 'diagnostics/export') {

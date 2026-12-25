@@ -368,12 +368,13 @@ test('Issue #2 + Comment: cross-screen duplicate 用户已注销 get distinct co
 
   const runner = createMacAppRunner(mockClient, { sleep: async () => {}, rng: () => 0.1 });
 
-  // 1) Precheck across all screens -> must find 3 DISTINCT rowKeys for d1, d2, d3 (single-pass zero-reset!)
+  // 1) Precheck across all screens -> Phase 1 finds 3 DISTINCT rowKeys for d1, d2, d3, and Phase 2 confirms all 3 via dual-signal!
   const preJob = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', maxInspect: 20 });
   assert.equal(preJob.status, 'completed');
   assert.equal(preJob.stats.deactivated, 3);
+  assert.equal(preJob.stats.checked, 3);
   assert.equal(preJob.stats.unblocked, 0);
-  const deactItems = preJob.items.filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED' || it.verdict === 'CANDIDATE_DEACTIVATED');
+  const deactItems = preJob.items.filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED');
   assert.equal(deactItems.length, 3);
   const uniqueKeys = new Set(deactItems.map((it) => it.rowKey));
   assert.equal(uniqueKeys.size, 3);
@@ -381,7 +382,8 @@ test('Issue #2 + Comment: cross-screen duplicate 用户已注销 get distinct co
   assert.match(deactItems[1].locationHint, /位于「正常乙」下方/);
   assert.match(deactItems[2].locationHint, /位于「正常乙」下方第 2 条/);
 
-  // At this point, viewportStart is at the BOTTOM of the list (just like real colleague's Issue #2!)
+  // Simulate user scrolled to the BOTTOM of the list (just like real colleague's Issue #2!)
+  viewportStart = 3;
   assert.ok(viewportStart > 0);
 
   // 2) Select ONLY d1 (top of list) while viewport is STILL at bottom -> must auto-rewind to top and unblock ONLY d1!
@@ -799,16 +801,55 @@ test('v1.9.0: single-pass precheck breaks 10-row Page 1 floor, handles duplicate
 
   const runner = createMacAppRunner(mockClient, { sleep: async () => {}, rng: () => 0.1 });
 
-  // 1) Default single-pass precheck: 0 profile clicks, breaks 10-row Page 1 floor, exact 16 unique rows, 3 distinct candidates!
+  // 1) Explicit list-only fallback (verifyProfilesInPrecheck: false): 0 profile clicks, breaks 10-row Page 1 floor, exact 16 unique rows, 3 distinct candidates!
+  const preListOnly = await runner.runBatchSync({
+    mode: 'precheck',
+    scanScope: 'fast_named',
+    verifyProfilesInPrecheck: false,
+    captureScreenshots: false,
+  });
+  assert.equal(preListOnly.status, 'completed');
+  assert.equal(preListOnly.stopReason, 'END_OF_LIST');
+  assert.equal(profileClicks, 0);
+  assert.equal(preListOnly.stats.listedTotal, 16);
+  assert.equal(preListOnly.stats.deactivated, 3);
+  const listOnlyCands = preListOnly.items.filter((i) => i.verdict === 'CANDIDATE_DEACTIVATED');
+  assert.equal(listOnlyCands.length, 3);
+  assert.equal(new Set(listOnlyCands.map((i) => i.rowKey)).size, 3);
+
+  // 1b) Default v1.11.0 two-phase precheck (verifyProfilesInPrecheck default ON):
+  //     Phase 1 scans all 16 unique rows; Phase 2 clicks into all 3 candidates to verify dual-signal!
+  //     d1 & d2 -> CONFIRMED_DEACTIVATED, spoof -> caught & blocked as ACTIVE right in precheck, listedTotal stays exact 16, 0 unblocks!
+  viewportStart = 0;
+  page2Loaded = false;
   const pre = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', captureScreenshots: false });
   assert.equal(pre.status, 'completed');
   assert.equal(pre.stopReason, 'END_OF_LIST');
-  assert.equal(profileClicks, 0);
+  assert.equal(profileClicks, 3);
   assert.equal(pre.stats.listedTotal, 16);
-  assert.equal(pre.stats.deactivated, 3);
-  const cands = pre.items.filter((i) => i.verdict === 'CANDIDATE_DEACTIVATED');
-  assert.equal(cands.length, 3);
-  assert.equal(new Set(cands.map((i) => i.rowKey)).size, 3);
+  assert.equal(pre.stats.checked, 3);
+  assert.equal(pre.stats.deactivated, 2);
+  assert.equal(pre.stats.unblocked, 0);
+  const confirmed = pre.items.filter((i) => i.verdict === 'CONFIRMED_DEACTIVATED');
+  const spoofed = pre.items.filter((i) => i.reason === 'spoofed_name_blocked_by_real_red_id');
+  assert.equal(confirmed.length, 2);
+  assert.equal(spoofed.length, 1);
+
+  // 1c) Standalone HTML end-of-run report generation includes stats, confirmed items, and spoofed notice
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { saveAuditReportHtml } = require('../node/report-html.cjs');
+  const tmpReportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xhs-report-test-'));
+  const savedReport = saveAuditReportHtml(pre, { driver: 'mac_app', pluginVersion: '1.11.0', outputDir: tmpReportDir });
+  assert.ok(fs.existsSync(savedReport.filePath));
+  const htmlContent = fs.readFileSync(savedReport.filePath, 'utf8');
+  assert.ok(htmlContent.includes('小红书黑名单清理 · 结束报告'));
+  assert.ok(htmlContent.includes('确认已注销'));
+  assert.ok(htmlContent.includes('spoofed_name_blocked_by_real_red_id'));
+  fs.rmSync(tmpReportDir, { recursive: true, force: true });
+
+  const cands = listOnlyCands;
 
   // 2) Select BOTH real d1 AND spoofed "用户已注销" (with Page 1 reset on every Back!):
   //    d1 MUST be unblocked, spoof MUST be blocked as ACTIVE (never unblocked!), listedTotal MUST stay <= 16!
@@ -892,7 +933,12 @@ test('v1.10.0: dynamic loading spinner extends wait without false END_OF_LIST, g
 
   try {
     const runner = createMacAppRunner(mockClient, { sleep: async () => {}, debugLogDir: tmpDir });
-    const job = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', captureScreenshots: false });
+    const job = await runner.runBatchSync({
+      mode: 'precheck',
+      scanScope: 'fast_named',
+      verifyProfilesInPrecheck: false,
+      captureScreenshots: false,
+    });
 
     assert.equal(job.status, 'completed');
     assert.equal(job.stopReason, 'END_OF_LIST');

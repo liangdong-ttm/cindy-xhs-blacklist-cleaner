@@ -247,8 +247,9 @@ function createRollingBlacklistTracker() {
     return { ...row, rowKey, anchor, locationHint };
   }
 
-  function resolveScreen(rawRows) {
+  function resolveScreen(rawRows, opts = {}) {
     const rows = Array.isArray(rawRows) ? rawRows : [];
+    const readOnly = Boolean(opts && opts.readOnly);
     const hadStream = stream.length > 0;
     lastResynced = false;
 
@@ -266,9 +267,9 @@ function createRollingBlacklistTracker() {
         });
       }
       for (let i = tailOverlap; i < rows.length; i++) {
-        out.push(appendNewRow(rows[i], rows, i));
+        out.push(readOnly ? { ...rows[i], rowKey: null, anchor: null, locationHint: '' } : appendNewRow(rows[i], rows, i));
       }
-      lastMeta = { matchMode: 'tail', overlap: tailOverlap, earlierStart: -1, streamLen: stream.length, resynced: false };
+      lastMeta = { matchMode: 'tail', overlap: tailOverlap, earlierStart: Math.max(0, stream.length - tailOverlap), streamLen: stream.length, resynced: false };
       return out;
     }
 
@@ -299,7 +300,7 @@ function createRollingBlacklistTracker() {
           });
           cursor = matchedIdx + 1;
         } else if (cursor >= stream.length) {
-          out.push(appendNewRow(row, rows, i));
+          out.push(readOnly ? { ...row, rowKey: null, anchor: null, locationHint: '' } : appendNewRow(row, rows, i));
           cursor = stream.length;
         } else {
           const prevNormal = out.slice().reverse().find((r) => !r.listLooksDeactivated)?.displayName || '^TOP';
@@ -314,6 +315,11 @@ function createRollingBlacklistTracker() {
       }
       lastMeta = { matchMode: 'earlier_resync', overlap: matchedCount, earlierStart, streamLen: stream.length, resynced: lastResynced };
       return out;
+    }
+
+    if (readOnly) {
+      lastMeta = { matchMode: 'unaligned', overlap: 0, earlierStart: -1, streamLen: stream.length, resynced: false };
+      return rows.map((r) => ({ ...r, rowKey: null, anchor: null, locationHint: '' }));
     }
 
     // 2b) Fallback to weak k=1 tail overlap ONLY when no earlier window matched

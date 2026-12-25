@@ -182,9 +182,28 @@ cindy.onHostMessage(async function (msg) {
         if (stRes && stRes.job) job = stRes.job;
       }
 
+      const effectiveDriver = startRes && startRes.driver ? startRes.driver : 'mac_app';
+      let reportHtmlPath = null;
+      try {
+        const repRes = await callWorker(
+          'report/export_html',
+          { driver: effectiveDriver },
+          { callId: msg.callId, timeoutMs: 30000 }
+        );
+        if (repRes && repRes.ok && repRes.reportHtmlPath) {
+          reportHtmlPath = repRes.reportHtmlPath;
+        }
+      } catch {}
+
       const st = job.stats || {};
       const dbg = job.debugSummary || null;
       const isPrecheck = mode !== 'clean';
+      const allItems = Array.isArray(job.items) ? job.items : [];
+      const confirmedDeactivatedCount = allItems.filter((it) => it && it.verdict === 'CONFIRMED_DEACTIVATED').length;
+      const candidateDeactivatedCount = allItems.filter((it) => it && it.verdict === 'CANDIDATE_DEACTIVATED').length;
+      const suspectedReviewCount = allItems.filter((it) => it && it.verdict === 'SUSPECTED_REVIEW').length;
+      const spoofBlockedCount = allItems.filter((it) => it && it.reason === 'spoofed_name_blocked_by_real_red_id').length;
+
       const operationSummary = {
         mode,
         readOnlyPrecheck: isPrecheck,
@@ -192,24 +211,33 @@ cindy.onHostMessage(async function (msg) {
         checkedCount: st.checked || 0,
         maxInspect,
         deactivatedCount: st.deactivated || 0,
+        confirmedDeactivatedCount,
+        candidateDeactivatedCount,
+        suspectedReviewCount,
+        spoofBlockedCount,
         unblockedCount: st.unblocked || 0,
         batchRemoveLimit,
         errorsCount: st.errors || 0,
         stopReason: job.stopReason || null,
+        reportHtmlPath,
         debugLogPath: job.debugLogPath || (dbg && dbg.debugLogPath) || null,
         debugSummary: dbg,
         progressText:
           (isPrecheck ? '[预检查模式·只读零删除] ' : '[清理模式] ') +
-          `本轮操作数量：扫描 ${st.listedTotal || 0} 行 · 核验详情 ${st.checked || 0}/${maxInspect} 人 · 发现已注销 ${st.deactivated || 0} 人 · 实际解除拉黑 ${st.unblocked || 0}/${batchRemoveLimit} 人 · 异常 ${st.errors || 0}` +
+          `本轮操作数量：扫描 ${st.listedTotal || 0} 行 · 进详情双信号核验 ${st.checked || 0}/${maxInspect} 人 · 确认已注销 ${confirmedDeactivatedCount} 人` +
+          (candidateDeactivatedCount > 0 ? `（另 ${candidateDeactivatedCount} 人待复核）` : '') +
+          (spoofBlockedCount > 0 ? ` · 拦截改名伪装 ${spoofBlockedCount} 人` : '') +
+          (suspectedReviewCount > 0 ? ` · 单信号待人工核对 ${suspectedReviewCount} 人` : '') +
+          ` · 实际解除拉黑 ${st.unblocked || 0}/${batchRemoveLimit} 人 · 异常 ${st.errors || 0}` +
           (dbg
             ? ` · 滚动 ${dbg.scrolls || 0} 次 / 跳行告警 ${dbg.overlapZeroGaps || 0} / 回顶 ${dbg.topResets || 0} / 慢分页等待 ${dbg.paginationWaits || 0}（最慢 ${dbg.maxPageLoadMs || 0}ms）`
             : '') +
           (job.stopReason ? `（${job.stopReason}）` : ''),
       };
 
-      // Compact LLM-friendly payload (strip heavy base64 images & omit bulky active rows; full screenshots remain in Console & Diagnostics)
-      const actionableItems = (Array.isArray(job.items) ? job.items : [])
-        .filter((it) => it && it.verdict !== 'ACTIVE')
+      // Compact LLM-friendly payload (strip heavy base64 images & omit bulky active rows; full screenshots remain in Console, HTML report & Diagnostics)
+      const actionableItems = allItems
+        .filter((it) => it && (it.verdict !== 'ACTIVE' || it.reason === 'spoofed_name_blocked_by_real_red_id'))
         .map((it) => ({
           rowKey: it.rowKey,
           displayName: it.displayName,
@@ -219,6 +247,8 @@ cindy.onHostMessage(async function (msg) {
           signals: it.signals || null,
           actionTaken: it.actionTaken,
           error: it.error || null,
+          hasListScreenshot: Boolean(it.listScreenshot),
+          hasProfileScreenshot: Boolean(it.profileScreenshot),
           hasScreenshots: Boolean(it.listScreenshot || it.profileScreenshot || (it.proofShots && it.proofShots.length)),
         }));
 
@@ -227,7 +257,8 @@ cindy.onHostMessage(async function (msg) {
         callId: msg.callId,
         ok: true,
         result: {
-          driver: startRes && startRes.driver ? startRes.driver : 'mac_app',
+          driver: effectiveDriver,
+          reportHtmlPath,
           job: {
             jobId: job.jobId,
             mode: job.mode,
@@ -237,7 +268,7 @@ cindy.onHostMessage(async function (msg) {
             stats: st,
             metrics: job.metrics || null,
             actionableItems,
-            totalItemsCount: Array.isArray(job.items) ? job.items.length : 0,
+            totalItemsCount: allItems.length,
             logs: Array.isArray(job.logs) ? job.logs.slice(-40) : [],
           },
           debugLogPath: job.debugLogPath || (dbg && dbg.debugLogPath) || null,
