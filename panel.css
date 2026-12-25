@@ -386,6 +386,49 @@ body {
   gap: 6px;
 }
 
+.batch-inline {
+  display: grid;
+  grid-template-columns: minmax(190px, 240px) minmax(0, 1fr);
+  gap: 10px 12px;
+  align-items: end;
+}
+@media (max-width: 640px) {
+  .batch-inline { grid-template-columns: 1fr; }
+}
+.batch-hint {
+  font-size: 12px;
+  color: var(--text-secondary, #666);
+  background: rgba(128, 128, 128, 0.07);
+  padding: 7px 10px;
+  border-radius: 8px;
+  line-height: 1.45;
+}
+
+.advanced-box {
+  margin-top: 2px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.2));
+  border-radius: 10px;
+  background: rgba(128, 128, 128, 0.04);
+}
+.advanced-box > summary {
+  padding: 7px 11px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-secondary, #666);
+  cursor: pointer;
+  user-select: none;
+}
+.advanced-box[open] > summary {
+  border-bottom: 1px solid var(--border-default, rgba(128, 128, 128, 0.16));
+  color: var(--text-primary, inherit);
+}
+.advanced-body {
+  padding: 10px 11px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .audit-layout {
   display: grid;
   grid-template-columns: 204px minmax(0, 1fr);

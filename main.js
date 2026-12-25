@@ -6,7 +6,7 @@ const DEFAULT_SETTINGS = {
   driver: 'auto',
   defaultMode: 'precheck',
   batchRemoveLimit: 5,
-  maxInspect: 30,
+  maxInspect: 200,
   scanScope: 'fast_named',
   minDelayMs: 1500,
   maxDelayMs: 3000,
@@ -145,7 +145,7 @@ cindy.onHostMessage(async function (msg) {
       const scanScope = args.scanScope === 'full' || args.scanScope === 'fast_named'
         ? args.scanScope
         : (saved.scanScope === 'full' ? 'full' : 'fast_named');
-      const maxInspect = Math.max(1, Math.min(200, Number(args.maxInspect || saved.maxInspect || 30)));
+      const maxInspect = Math.max(1, Math.min(1500, Number(args.maxInspect || saved.maxInspect || 200)));
       const batchRemoveLimit = Math.max(1, Math.min(50, Number(args.batchRemoveLimit || saved.batchRemoveLimit || 5)));
       const strictDualSignal = args.strictDualSignal !== undefined
         ? Boolean(args.strictDualSignal)

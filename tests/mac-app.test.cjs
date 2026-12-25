@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
+  sanitizeAxControls,
   parseMacBlacklistRows,
   parseMacProfileDetail,
   parseMacChatPage,
@@ -426,4 +427,239 @@ test('Issue #2 + Comment: cross-screen duplicate 用户已注销 get distinct co
   assert.equal(missJob.stopReason, 'SELECTED_TARGET_NOT_FOUND');
   assert.ok(missJob.stats.listedTotal > 0);
   assert.equal(missJob.stats.unblocked, 0);
+});
+
+test('v1.8.0: sanitizeAxControls redacts private user nicknames while keeping whitelisted UI controls', () => {
+  const nodes = [
+    ax('AXButton', 'navi back', 0.02, 0.06, 0.04, 0.03),
+    ax('AXHeading', '黑名单', 0.45, 0.07, 0.1, 0.02),
+    ax('AXButton', '张小红私密好友昵称', 0.08, 0.16, 0.3, 0.03),
+    ax('AXButton', '设置', 0.94, 0.30, 0.04, 0.03),
+    ax('AXCheckBox', '加入黑名单', 0.92, 0.31, 0.04, 0.02, '1'),
+    ax('AXStaticText', '普通隐私文案不应出现', 0.08, 0.50, 0.4, 0.03),
+  ];
+  const sanitized = sanitizeAxControls(nodes);
+  assert.equal(sanitized.some((c) => c.label === '黑名单'), true);
+  assert.equal(sanitized.some((c) => c.label === '设置'), true);
+  assert.equal(sanitized.some((c) => c.label === '加入黑名单' && c.value === '1'), true);
+  const serialized = JSON.stringify(sanitized);
+  assert.equal(serialized.includes('张小红'), false);
+  assert.equal(serialized.includes('普通隐私'), false);
+  assert.equal(sanitized.some((c) => c.label === '<redacted len=9>'), true);
+});
+
+test('v1.8.0: navigateToBlacklist stops quickly on stalled unknown page and unblock halts on TARGET_STALLED_OR_CAPTCHA', async () => {
+  // 1) Stuck on unknown modal/login page -> stops quickly after 2 unchanged checks instead of clicking 10 times
+  let navClicks = 0;
+  const stuckClient = {
+    async focus() { return { ok: true }; },
+    async inspect() {
+      return { ok: true, nodes: [ax('AXStaticText', '请先登录小红书', 0.2, 0.4, 0.6, 0.05)] };
+    },
+    async clickAbs() { navClicks++; return { ok: true }; },
+    async clickRel() { navClicks++; return { ok: true }; },
+    async scroll() { return { ok: true }; },
+  };
+  const stuckRunner = createMacAppRunner(stuckClient, { sleep: async () => {} });
+  const stuckJob = await stuckRunner.runBatchSync({ mode: 'precheck', captureScreenshots: false });
+  assert.equal(stuckJob.status, 'stopped');
+  assert.equal(stuckJob.stopReason, 'NOT_ON_BLACKLIST_PAGE');
+  assert.ok(navClicks <= 3);
+
+  // 2) Single target unblock hanging past targetTimeoutMs -> halts with TARGET_STALLED_OR_CAPTCHA
+  let screen = 'blacklist';
+  const hangingClient = {
+    async focus() { return { ok: true }; },
+    async cropLast() { return { ok: true, screenshotDataUrl: 'data:image/jpeg;base64,AA==' }; },
+    async inspect() {
+      if (screen === 'blacklist') {
+        return {
+          ok: true,
+          nodes: [
+            ax('AXHeading', '黑名单', 0.45, 0.07, 0.1, 0.02),
+            ax('AXStaticText', '用户已注销', 0.08, 0.16, 0.2, 0.03),
+          ],
+        };
+      }
+      return {
+        ok: true,
+        nodes: [
+          ax('AXButton', '返回', 0.02, 0.06, 0.04, 0.03),
+          ax('AXButton', '用户已注销', 0.12, 0.14, 0.15, 0.03),
+          ax('AXGenericElement', '小红书号：(null)', 0.12, 0.18, 0.2, 0.02),
+          ax('AXButton', '私信', 0.90, 0.24, 0.06, 0.03),
+        ],
+      };
+    },
+    async clickAbs(x) {
+      if (screen === 'blacklist') {
+        screen = 'profile';
+        return { ok: true };
+      }
+      // Simulate silent visual slider captcha / hang when clicking 私信
+      if (x > 1500) {
+        await new Promise((r) => setTimeout(r, 6000));
+      }
+      return { ok: true };
+    },
+    async clickRel() { return { ok: true }; },
+    async scroll() { return { ok: true }; },
+  };
+  const hangRunner = createMacAppRunner(hangingClient, { sleep: async () => {} });
+  const hangJob = await hangRunner.runBatchSync({
+    mode: 'clean',
+    scanScope: 'fast_named',
+    batchRemoveLimit: 5,
+    targetTimeoutMs: 5000,
+    captureScreenshots: false,
+  });
+  assert.equal(hangJob.status, 'stopped');
+  assert.equal(hangJob.stopReason, 'TARGET_STALLED_OR_CAPTCHA');
+  assert.equal(hangJob.stats.unblocked, 0);
+});
+
+test('v1.8.0: forced top-reset on EVERY return from profile/unblock NEVER loops infinitely, NEVER double-counts, and finishes all 12 rows accurately', async () => {
+  const listData = [
+    { id: 'u1', name: '邻居A', deactivated: false },
+    { id: 'u2', name: '邻居B', deactivated: false },
+    { id: 'd1', name: '用户已注销', deactivated: true },
+    { id: 'u3', name: '邻居C', deactivated: false },
+    { id: 'u4', name: '邻居D', deactivated: false },
+    { id: 'u5', name: '邻居E', deactivated: false },
+    { id: 'd2', name: '用户已注销', deactivated: true },
+    { id: 'u6', name: '邻居F', deactivated: false },
+    { id: 'u7', name: '邻居G', deactivated: false },
+    { id: 'u8', name: '邻居H', deactivated: false },
+    { id: 'd3', name: '用户已注销', deactivated: true },
+    { id: 'u9', name: '邻居I', deactivated: false },
+  ];
+  const removed = new Set();
+  const pageSize = 4;
+  let viewportStart = 0;
+  let screen = 'blacklist';
+  let activeUser = null;
+  let switchOn = true;
+
+  function visible() {
+    const alive = listData.filter((u) => !removed.has(u.id));
+    const maxStart = Math.max(0, alive.length - pageSize);
+    viewportStart = Math.max(0, Math.min(viewportStart, maxStart));
+    return alive.slice(viewportStart, viewportStart + pageSize);
+  }
+
+  const mockClient = {
+    async focus() { return { ok: true }; },
+    async cropLast() { return { ok: true, screenshotDataUrl: 'data:image/jpeg;base64,AA==' }; },
+    async inspect() {
+      if (screen === 'blacklist') {
+        const rows = visible();
+        return {
+          ok: true,
+          nodes: [
+            ax('AXButton', 'navi back', 0.02, 0.06, 0.05, 0.04),
+            ax('AXHeading', '黑名单', 0.45, 0.07, 0.1, 0.02),
+            ...rows.map((u, i) => ax('AXStaticText', u.name, 0.08, 0.16 + i * 0.15, 0.25, 0.03)),
+          ],
+        };
+      }
+      if (screen === 'profile') {
+        return {
+          ok: true,
+          nodes: [
+            ax('AXButton', '返回', 0.02, 0.06, 0.04, 0.03),
+            ax('AXButton', activeUser.name, 0.12, 0.14, 0.15, 0.03),
+            ax('AXGenericElement', activeUser.deactivated ? '小红书号：(null)' : '小红书号：112233', 0.12, 0.18, 0.2, 0.02),
+            ax('AXButton', '私信', 0.90, 0.24, 0.06, 0.03),
+          ],
+        };
+      }
+      if (screen === 'chat') {
+        return {
+          ok: true,
+          nodes: [
+            ax('AXButton', 'navi back', 0.02, 0.06, 0.04, 0.03),
+            ax('AXButton', 'icon message more', 0.92, 0.06, 0.05, 0.04),
+            ax('AXStaticText', '只能发送1条消息', 0.05, 0.12, 0.8, 0.03),
+          ],
+        };
+      }
+      return {
+        ok: true,
+        nodes: [
+          ax('AXButton', 'navi back', 0.02, 0.06, 0.04, 0.03),
+          ax('AXStaticText', '加入黑名单', 0.05, 0.30, 0.6, 0.04),
+          ax('AXCheckBox', '加入黑名单', 0.92, 0.31, 0.04, 0.02, switchOn ? '1' : '0'),
+          ax('AXStaticText', '清空聊天记录', 0.05, 0.42, 0.6, 0.04),
+        ],
+      };
+    },
+    async clickAbs(x, y) {
+      if (screen === 'blacklist') {
+        const relY = (y - 200) / 800;
+        const rows = visible();
+        const idx = rows.findIndex((_, i) => Math.abs(relY - (0.16 + i * 0.15 + 0.015)) < 0.05);
+        if (idx >= 0) {
+          activeUser = rows[idx];
+          switchOn = true;
+          screen = 'profile';
+        }
+      } else if (screen === 'profile') {
+        if (x < 1080) {
+          // SIMULATE XIAOHONGSHU FORCE-REFRESHING BACK TO ROW #1 ON EVERY RETURN!
+          screen = 'blacklist';
+          viewportStart = 0;
+        } else {
+          screen = 'chat';
+        }
+      } else if (screen === 'chat') {
+        if (x < 1080) screen = 'profile';
+        else screen = 'chat_settings';
+      } else if (screen === 'chat_settings') {
+        if (x < 1080) screen = 'chat';
+        else {
+          switchOn = false;
+          removed.add(activeUser.id);
+        }
+      }
+      return { ok: true };
+    },
+    async clickRel() { return { ok: true }; },
+    async scroll(delta) {
+      if (delta < 0) viewportStart += delta <= -50 ? 3 : 2;
+      else viewportStart = Math.max(0, viewportStart - 4);
+      return { ok: true };
+    },
+  };
+
+  const runner = createMacAppRunner(mockClient, { sleep: async () => {}, rng: () => 0.2 });
+
+  // 1) Precheck under forced top-reset after EVERY profile view:
+  //    Must find ALL 3 deactivated accounts, NEVER stop early, NEVER double-count (listedTotal === 12 exactly!)
+  const preJob = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', maxInspect: 50, captureScreenshots: false });
+  assert.equal(preJob.status, 'completed');
+  assert.equal(preJob.stopReason, 'END_OF_LIST');
+  assert.equal(preJob.stats.listedTotal, 12);
+  assert.equal(preJob.stats.deactivated, 3);
+  assert.equal(preJob.stats.unblocked, 0);
+  const deact = preJob.items.filter((i) => i.verdict === 'CONFIRMED_DEACTIVATED');
+  assert.equal(deact.length, 3);
+  assert.equal(new Set(deact.map((i) => i.rowKey)).size, 3);
+
+  // 2) Targeted delete of d2 & d3 while STILL force-resetting to row #0 on every return:
+  const delJob = await runner.runBatchSync({
+    mode: 'delete_selected',
+    selectedRowKeys: [deact[1].rowKey, deact[2].rowKey],
+    selectedItems: [
+      { rowKey: deact[1].rowKey, displayName: deact[1].displayName, anchor: deact[1].anchor },
+      { rowKey: deact[2].rowKey, displayName: deact[2].displayName, anchor: deact[2].anchor },
+    ],
+    batchRemoveLimit: 5,
+    captureScreenshots: false,
+  });
+  assert.equal(delJob.status, 'completed');
+  assert.equal(delJob.stopReason, 'ALL_SELECTED_DELETED');
+  assert.equal(delJob.stats.unblocked, 2);
+  assert.equal(removed.has('d1'), false);
+  assert.equal(removed.has('d2'), true);
+  assert.equal(removed.has('d3'), true);
 });

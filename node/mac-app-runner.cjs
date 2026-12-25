@@ -2,6 +2,7 @@
 
 const {
   createRollingBlacklistTracker,
+  sanitizeAxControls,
   detectMacRisk,
   parseMacBlacklistRows,
   parseMacProfileDetail,
@@ -154,6 +155,7 @@ function createMacAppRunner(macClient, opts = {}) {
       chatSettings,
       screenshotDataUrl: res.screenshotDataUrl || null,
       axNodeCount: nodes.length,
+      sanitizedControls: sanitizeAxControls(nodes, 40),
     };
   }
 
@@ -197,6 +199,8 @@ function createMacAppRunner(macClient, opts = {}) {
    */
   async function navigateToBlacklist(params, job, maxSteps = 10) {
     const captureScreenshots = params.captureScreenshots !== false;
+    let lastRouteSig = '';
+    let sameRouteCount = 0;
     for (let step = 0; step < maxSteps; step++) {
       if (job && job.stopRequested) return { ok: false, stopped: true };
       const res = await macClient.inspect({ includeShot: captureScreenshots, maxWidth: 380, quality: 0.62 });
@@ -207,6 +211,18 @@ function createMacAppRunner(macClient, opts = {}) {
       if (route.page === 'blacklist_list') {
         if (step > 0) pushLog(job, 'info', `[Mac 寻路容错] 已自动回到「黑名单」列表页（共 ${step} 步）`);
         return { ok: true, listInfo: route.listInfo, res };
+      }
+
+      const routeSig = `${route.page}|${route.action || ''}|${route.label || ''}|${(res.nodes || []).length}`;
+      if (routeSig === lastRouteSig) {
+        sameRouteCount++;
+        if (sameRouteCount >= 2 && route.action !== 'scroll_down') {
+          pushLog(job, 'warn', `[Mac 寻路容错] 页面连续停留在 ${route.page} 无变化（可能存在未登录页或未知弹窗），已停止盲点`);
+          return { ok: false, reason: 'NAV_STALLED', page: route.page };
+        }
+      } else {
+        sameRouteCount = 0;
+        lastRouteSig = routeSig;
       }
 
       if (route.action === 'click' && route.absTap) {
@@ -451,9 +467,10 @@ function createMacAppRunner(macClient, opts = {}) {
     const isReadOnlyPrecheck = mode === 'precheck';
     const scanScope = params.scanScope === 'full' ? 'full' : 'fast_named';
     const captureScreenshots = params.captureScreenshots !== false;
-    const maxInspect = Math.max(1, Math.min(1500, Number(params.maxInspect || 30)));
+    const maxInspect = Math.max(1, Math.min(1500, Number(params.maxInspect || 200)));
     const batchRemoveLimit = Math.max(1, Math.min(50, Number(params.batchRemoveLimit || 5)));
     const maxScrolls = Math.max(1, Math.min(500, Number(params.maxScrolls || 360)));
+    const targetTimeoutMs = Math.max(5000, Math.min(120000, Number(params.targetTimeoutMs || 25000)));
     const minDelayMs = Math.max(400, Number(params.minDelayMs || 1500));
     const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs || 3000));
     const skipCachedActive = params.skipCachedActive !== false;
@@ -467,12 +484,14 @@ function createMacAppRunner(macClient, opts = {}) {
     const removedAnchorGroups = new Set(); // "prevName|displayName" where an earlier duplicate was removed in this run
     const seenActiveKeys = new Set(Array.isArray(params.cachedActiveKeys) ? params.cachedActiveKeys : []);
     const visitedInRun = new Set();
+    const uniqueListedKeys = new Set();
     const tracker = createRollingBlacklistTracker();
 
     let scrollCount = 0;
-    let consecutiveNoProgress = 0;
-    const seenPageSigs = new Set();
+    let consecutiveSameScreen = 0;
+    let prevScrollSig = '';
     let lastLoggedPageSig = '';
+    let loggedFastForwardOnCurrentReset = false;
     let orderCounter = 0;
     let didRewindToTop = false;
     const initialSelectedCount = remainingKeys.size;
@@ -551,12 +570,22 @@ function createMacAppRunner(macClient, opts = {}) {
           break;
         }
 
-        // Stitch current screen into rolling global list so duplicate "用户已注销" rows across screens keep distinct context-anchored rowKeys!
+        // Stitch current screen into rolling global list so duplicate "用户已注销" rows across screens keep distinct context-anchored rowKeys,
+        // and returning to top after a profile view / unblock re-syncs without double-counting or false END_OF_LIST!
         const stitchedRows = tracker.resolveScreen(rawListInfo.rows);
         const listInfo = { ...rawListInfo, rows: stitchedRows };
+        const isFastForwardingResync = tracker.wasResynced();
+        if (isFastForwardingResync && !loggedFastForwardOnCurrentReset && visitedInRun.size >= 4) {
+          loggedFastForwardOnCurrentReset = true;
+          pushLog(
+            job,
+            'info',
+            `检测到返回黑名单后列表自动刷新回顶部，自动跳过已浏览的 ${uniqueListedKeys.size} 人并快速滚回上次进度继续...`
+          );
+        }
 
         const curPageSig = buildSig(listInfo.rows);
-        if (captureScreenshots && curPageSig !== lastLoggedPageSig) {
+        if (captureScreenshots && curPageSig !== lastLoggedPageSig && !isFastForwardingResync) {
           lastLoggedPageSig = curPageSig;
           const pageShot = await grabShot({ maxWidth: 340, quality: 0.6 });
           pushAuditFrame(job, {
@@ -590,7 +619,8 @@ function createMacAppRunner(macClient, opts = {}) {
             }
             if (!hitKey) {
               visitedInRun.add(row.rowKey);
-              job.stats.listedTotal++;
+              uniqueListedKeys.add(row.rowKey);
+              job.stats.listedTotal = uniqueListedKeys.size;
               continue;
             }
             matchedTargetKey = hitKey;
@@ -600,7 +630,8 @@ function createMacAppRunner(macClient, opts = {}) {
 
           if (scanScope === 'fast_named' && !row.listLooksDeactivated) {
             visitedInRun.add(row.rowKey);
-            job.stats.listedTotal++;
+            uniqueListedKeys.add(row.rowKey);
+            job.stats.listedTotal = uniqueListedKeys.size;
             job.stats.active++;
             job.items.push({
               orderIndex: orderCounter++,
@@ -619,6 +650,8 @@ function createMacAppRunner(macClient, opts = {}) {
 
           if (skipCachedActive && seenActiveKeys.has(row.rowKey)) {
             visitedInRun.add(row.rowKey);
+            uniqueListedKeys.add(row.rowKey);
+            job.stats.listedTotal = uniqueListedKeys.size;
             job.stats.skippedCached++;
             continue;
           }
@@ -628,21 +661,23 @@ function createMacAppRunner(macClient, opts = {}) {
 
         if (!nextRow) {
           const sig = curPageSig;
-          if (sig && seenPageSigs.has(sig)) consecutiveNoProgress++;
-          else consecutiveNoProgress = 0;
-          if (sig) seenPageSigs.add(sig);
+          // True bottom check: ONLY count stall when a downward scroll leaves the EXACT SAME screen unchanged!
+          if (sig && sig === prevScrollSig) consecutiveSameScreen++;
+          else consecutiveSameScreen = 0;
+          prevScrollSig = sig;
 
-          if (consecutiveNoProgress >= 2 || scrollCount >= maxScrolls) {
+          if (consecutiveSameScreen >= 2 || scrollCount >= maxScrolls) {
             // In delete_selected mode, if we started mid-list / at bottom after precheck and haven't searched from the very top yet, rewind to top once!
             if (mode === 'delete_selected' && remainingKeys.size > 0 && !didRewindToTop && scrollCount < maxScrolls) {
               didRewindToTop = true;
               pushLog(job, 'info', `当前位置向下未定位到剩余 ${remainingKeys.size} 个目标，自动滚回黑名单顶部从头检索...`);
               await scrollBackToTop(params, job, 45);
               visitedInRun.clear();
-              seenPageSigs.clear();
               tracker.reset();
-              consecutiveNoProgress = 0;
+              consecutiveSameScreen = 0;
+              prevScrollSig = '';
               lastLoggedPageSig = '';
+              loggedFastForwardOnCurrentReset = false;
               continue;
             }
 
@@ -659,19 +694,26 @@ function createMacAppRunner(macClient, opts = {}) {
 
             job.status = 'completed';
             job.stopReason = scrollCount >= maxScrolls ? 'MAX_SCROLLS_REACHED' : 'END_OF_LIST';
-            pushLog(job, 'info', `已扫描至黑名单底部（共浏览 ${job.stats.listedTotal} 条，确认已注销 ${job.stats.deactivated} 人）`);
+            pushLog(job, 'info', `已扫描至黑名单底部（共去重浏览 ${job.stats.listedTotal} 条，确认已注销 ${job.stats.deactivated} 人）`);
             break;
           }
 
-          await macClient.scroll(-38, 12);
+          // Faster scroll stride while fast-forwarding through already-visited rows after a top-refresh reset
+          const scrollDelta = isFastForwardingResync ? -58 : -38;
+          const scrollWaitMs = isFastForwardingResync ? 240 : 420;
+          await macClient.scroll(scrollDelta, 12);
           scrollCount++;
           job.stats.scrolls = scrollCount;
-          await sleep(420);
+          await sleep(scrollWaitMs);
           continue;
         }
 
+        loggedFastForwardOnCurrentReset = false;
+        consecutiveSameScreen = 0;
+        prevScrollSig = '';
         visitedInRun.add(nextRow.rowKey);
-        job.stats.listedTotal++;
+        uniqueListedKeys.add(nextRow.rowKey);
+        job.stats.listedTotal = uniqueListedKeys.size;
         job.currentTarget = { rowKey: nextRow.rowKey, displayName: nextRow.displayName, locationHint: nextRow.locationHint };
 
         const proofShots = [];
@@ -788,9 +830,35 @@ function createMacAppRunner(macClient, opts = {}) {
 
           // HARD READ-ONLY LOCK: precheck mode NEVER unblocks anyone!
           if (!isReadOnlyPrecheck && (mode === 'clean' || mode === 'delete_selected')) {
-            const res = profile.directUnblockButton
-              ? await unblockViaDirectButton(profile, params, job, nextRow, proofShots)
-              : await unblockViaImSwitch(profile, params, job, nextRow, proofShots);
+            const targetStartedAt = Date.now();
+            const runUnblock = () =>
+              profile.directUnblockButton
+                ? unblockViaDirectButton(profile, params, job, nextRow, proofShots)
+                : unblockViaImSwitch(profile, params, job, nextRow, proofShots);
+            let stallTimer = null;
+            const res = await Promise.race([
+              runUnblock().finally(() => { if (stallTimer) clearTimeout(stallTimer); }),
+              new Promise((resolve) => {
+                stallTimer = setTimeout(() => {
+                  resolve({
+                    ok: false,
+                    stalled: true,
+                    reason: 'TARGET_STALLED_OR_CAPTCHA',
+                    message: `单条解除操作超过 ${Math.round(targetTimeoutMs / 1000)} 秒无进展（疑似遇到纯图形滑块验证码或页面卡死），已紧急停机保护`,
+                  });
+                }, targetTimeoutMs);
+              }),
+            ]);
+            if (res.stalled || Date.now() - targetStartedAt > targetTimeoutMs * 1.5) {
+              record.actionTaken = 'unblock_failed';
+              record.error = res.message || '操作超时卡死';
+              job.stats.errors++;
+              job.items.push(record);
+              job.status = 'stopped';
+              job.stopReason = 'TARGET_STALLED_OR_CAPTCHA';
+              pushLog(job, 'error', `${record.error}（请检查小红书窗口是否弹出验证码或网络卡顿后再继续）`);
+              break;
+            }
             if (!res.ok) {
               if (res.risk) { job.status = 'stopped'; job.stopReason = 'RISK_CONTROL_DETECTED'; break; }
               record.actionTaken = 'unblock_failed';

@@ -9,7 +9,7 @@
     driver: 'mac_app',
     defaultMode: 'precheck',
     batchRemoveLimit: 5,
-    maxInspect: 30,
+    maxInspect: 200,
     scanScope: 'fast_named',
     minDelayMs: 1500,
     maxDelayMs: 3000,

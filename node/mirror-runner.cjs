@@ -514,9 +514,10 @@ function createMirrorRunner(mirrorClient, options = {}) {
     const mode = rawMode === 'clean' || rawMode === 'delete_selected' ? rawMode : 'precheck';
     const scanScope = params.scanScope || 'fast_named';
     const captureScreenshots = params.captureScreenshots !== false;
-    const maxInspect = Math.max(1, Math.min(1500, Number(params.maxInspect || 30)));
+    const maxInspect = Math.max(1, Math.min(1500, Number(params.maxInspect || 200)));
     const batchRemoveLimit = Math.max(1, Math.min(50, Number(params.batchRemoveLimit || 5)));
     const maxScrolls = Math.max(1, Math.min(500, Number(params.maxScrolls || 360)));
+    const targetTimeoutMs = Math.max(5000, Math.min(120000, Number(params.targetTimeoutMs || 25000)));
     const minDelayMs = Math.max(500, Number(params.minDelayMs || 1500));
     const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs || 3000));
     const skipCachedActive = params.skipCachedActive !== false;
@@ -531,13 +532,15 @@ function createMirrorRunner(mirrorClient, options = {}) {
     const removedAnchorGroups = new Set();
     const seenActiveKeys = new Set(Array.isArray(params.cachedActiveKeys) ? params.cachedActiveKeys : []);
     const visitedInRun = new Set();
+    const uniqueListedKeys = new Set();
     const tracker = createRollingBlacklistTracker();
     const initialSelectedCount = remainingKeys.size;
     let didRewindToTop = false;
 
     let scrollCount = 0;
-    let consecutiveNoProgress = 0;
-    const seenPageSigs = new Set();
+    let consecutiveSameScreen = 0;
+    let prevScrollSig = '';
+    let loggedFastForwardOnCurrentReset = false;
     let lastLoggedPageSig = '';
     let orderCounter = 0;
 
@@ -638,9 +641,18 @@ function createMirrorRunner(mirrorClient, options = {}) {
         }
 
         listInfo = { ...listInfo, rows: tracker.resolveScreen(listInfo.rows) };
+        const isFastForwardingResync = tracker.wasResynced();
+        if (isFastForwardingResync && !loggedFastForwardOnCurrentReset && visitedInRun.size >= 4) {
+          loggedFastForwardOnCurrentReset = true;
+          pushLog(
+            job,
+            'info',
+            `检测到返回黑名单后列表刷新回顶部，自动跳过已浏览的 ${uniqueListedKeys.size} 人并快速滚回上次进度继续...`
+          );
+        }
 
         const curPageSig = buildSig(listInfo.rows);
-        if (captureScreenshots && curPageSig !== lastLoggedPageSig) {
+        if (captureScreenshots && curPageSig !== lastLoggedPageSig && !isFastForwardingResync) {
           lastLoggedPageSig = curPageSig;
           const pageShot = await grabShot({ maxWidth: 300, quality: 0.56 });
           pushAuditFrame(job, {
@@ -673,7 +685,8 @@ function createMirrorRunner(mirrorClient, options = {}) {
             }
             if (!hitKey) {
               visitedInRun.add(row.rowKey);
-              job.stats.listedTotal++;
+              uniqueListedKeys.add(row.rowKey);
+              job.stats.listedTotal = uniqueListedKeys.size;
               continue;
             }
             matchedTargetKey = hitKey;
@@ -683,7 +696,8 @@ function createMirrorRunner(mirrorClient, options = {}) {
 
           if (scanScope === 'fast_named' && !row.listLooksDeactivated) {
             visitedInRun.add(row.rowKey);
-            job.stats.listedTotal++;
+            uniqueListedKeys.add(row.rowKey);
+            job.stats.listedTotal = uniqueListedKeys.size;
             job.stats.active++;
             job.items.push({
               orderIndex: orderCounter++,
@@ -702,6 +716,8 @@ function createMirrorRunner(mirrorClient, options = {}) {
 
           if (skipCachedActive && seenActiveKeys.has(row.rowKey)) {
             visitedInRun.add(row.rowKey);
+            uniqueListedKeys.add(row.rowKey);
+            job.stats.listedTotal = uniqueListedKeys.size;
             job.stats.skippedCached++;
             continue;
           }
@@ -711,11 +727,11 @@ function createMirrorRunner(mirrorClient, options = {}) {
 
         if (!nextRow) {
           const sig = curPageSig;
-          if (sig && seenPageSigs.has(sig)) consecutiveNoProgress++;
-          else consecutiveNoProgress = 0;
-          if (sig) seenPageSigs.add(sig);
+          if (sig && sig === prevScrollSig) consecutiveSameScreen++;
+          else consecutiveSameScreen = 0;
+          prevScrollSig = sig;
 
-          if (consecutiveNoProgress >= 2 || scrollCount >= maxScrolls) {
+          if (consecutiveSameScreen >= 2 || scrollCount >= maxScrolls) {
             if (mode === 'delete_selected' && remainingKeys.size > 0 && !didRewindToTop && scrollCount < maxScrolls) {
               didRewindToTop = true;
               pushLog(job, 'info', `当前位置向下未定位到剩余 ${remainingKeys.size} 个目标，自动滚回黑名单顶部从头检索...`);
@@ -724,10 +740,11 @@ function createMirrorRunner(mirrorClient, options = {}) {
                 await sleep(220);
               }
               visitedInRun.clear();
-              seenPageSigs.clear();
               tracker.reset();
-              consecutiveNoProgress = 0;
+              consecutiveSameScreen = 0;
+              prevScrollSig = '';
               lastLoggedPageSig = '';
+              loggedFastForwardOnCurrentReset = false;
               continue;
             }
             if (mode === 'delete_selected' && remainingKeys.size > 0) {
@@ -738,19 +755,24 @@ function createMirrorRunner(mirrorClient, options = {}) {
             }
             job.status = 'completed';
             job.stopReason = scrollCount >= maxScrolls ? 'MAX_SCROLLS_REACHED' : 'END_OF_LIST';
-            pushLog(job, 'info', '已滚动至黑名单底部，处理完成');
+            pushLog(job, 'info', `已滚动至黑名单底部，处理完成（共去重浏览 ${job.stats.listedTotal} 条）`);
             break;
           }
 
-          await mirrorClient.scroll(-34, 13);
+          const scrollDelta = isFastForwardingResync ? -54 : -34;
+          await mirrorClient.scroll(scrollDelta, 13);
           scrollCount++;
           job.stats.scrolls = scrollCount;
-          await waitTransition(cap.frameHash, 750);
+          await waitTransition(cap.frameHash, isFastForwardingResync ? 450 : 750);
           continue;
         }
 
+        loggedFastForwardOnCurrentReset = false;
+        consecutiveSameScreen = 0;
+        prevScrollSig = '';
         visitedInRun.add(nextRow.rowKey);
-        job.stats.listedTotal++;
+        uniqueListedKeys.add(nextRow.rowKey);
+        job.stats.listedTotal = uniqueListedKeys.size;
         job.currentTarget = { rowKey: nextRow.rowKey, displayName: nextRow.displayName };
 
         const proofShots = [];
@@ -880,7 +902,32 @@ function createMirrorRunner(mirrorClient, options = {}) {
           };
 
           if (mode === 'clean' || mode === 'delete_selected') {
-            const res = await unblockTargetUser(profile, params, job, nextRow, proofShots);
+            let stallTimer = null;
+            const res = await Promise.race([
+              unblockTargetUser(profile, params, job, nextRow, proofShots).finally(() => {
+                if (stallTimer) clearTimeout(stallTimer);
+              }),
+              new Promise((resolve) => {
+                stallTimer = setTimeout(() => {
+                  resolve({
+                    ok: false,
+                    stalled: true,
+                    reason: 'TARGET_STALLED_OR_CAPTCHA',
+                    message: `单条解除操作超过 ${Math.round(targetTimeoutMs / 1000)} 秒无进展（疑似遇到图形滑块验证码或页面卡死），已紧急停机保护`,
+                  });
+                }, targetTimeoutMs);
+              }),
+            ]);
+            if (res.stalled) {
+              record.actionTaken = 'unblock_failed';
+              record.error = res.message || '操作超时卡死';
+              job.stats.errors++;
+              job.items.push(record);
+              job.status = 'stopped';
+              job.stopReason = 'TARGET_STALLED_OR_CAPTCHA';
+              pushLog(job, 'error', `${record.error}（请检查小红书界面是否弹出验证码后再继续）`);
+              break;
+            }
             if (!res.ok) {
               if (res.paused) {
                 job.status = 'stopped';

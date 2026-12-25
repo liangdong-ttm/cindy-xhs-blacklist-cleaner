@@ -12,10 +12,10 @@
       <div class="hero-main">
         <div class="hero-title-row">
           <h1 id="t-title">小红书黑名单清理控制台</h1>
-          <span class="pill pill-accent" id="t-badge">预检查安全模式 · 三引擎（Mac版 / iPhone镜像 / Android）</span>
+          <span class="pill pill-accent" id="t-badge">v1.8 · 预检查只读核对 → 分批安全清理</span>
         </div>
         <p class="subtitle" id="t-subtitle">
-          1. <strong>预检查模式（默认只读零删除）</strong>：先无损提取黑名单数据与「用户已注销 + 小红书号：(null)」双信号证据清单，支持导出 CSV / HTML 人工核对；2. 核对无误勾选后再按单批安全上限（默认 5 人）解除拉黑，全程保留红十字截图档案。
+          先用<strong>「预检查模式（只读零删除）」</strong>扫出全部「用户已注销 + 小红书号：(null)」双信号账号与位置锚点，核对截图后勾选，再按单批安全上限（默认 5 人）解除拉黑。
         </p>
       </div>
       <div class="hero-actions">
@@ -67,58 +67,26 @@
 
       <div class="card">
         <div class="card-head">
-          <h2 id="t-config-card">步骤 2：扫描策略与删除护栏</h2>
+          <h2 id="t-config-card">步骤 2：开始预检查与分批清理</h2>
           <span class="pill" id="cache-badge">已缓存活跃账号：0</span>
         </div>
-        <div class="field-grid">
+
+        <div class="batch-inline">
           <label class="field">
-            <span id="t-label-scope">扫描范围（1500 人效率）</span>
-            <select id="select-scope">
-              <option value="fast_named">极速精准：仅点进列表显示「用户已注销」行复核（推荐）</option>
-              <option value="full">全量深度：逐行点进所有未缓存用户头像核验</option>
-            </select>
-          </label>
-          <label class="field">
-            <span id="t-label-max-inspect">本轮最多核验详情人数（同步插件设置）</span>
-            <input id="input-max-inspect" type="number" min="1" max="1500" value="30">
-          </label>
-          <label class="field">
-            <span id="t-label-batch-remove">单次最多解除拉黑人数（安全上限）</span>
+            <span id="t-label-batch-remove">单次最多解除拉黑人数（安全上限，默认 5 人）</span>
             <input id="input-batch-remove" type="number" min="1" max="50" value="5">
           </label>
-          <label class="field">
-            <span id="t-label-delay">删除后随机间隔 (ms)</span>
-            <div class="inline-pair">
-              <input id="input-min-delay" type="number" min="500" max="15000" value="1500">
-              <span>~</span>
-              <input id="input-max-delay" type="number" min="800" max="20000" value="3000">
-            </div>
-          </label>
-        </div>
-
-        <div class="toggle-row">
-          <label class="checkbox-label">
-            <input id="chk-screenshots" type="checkbox" checked>
-            <span id="t-chk-shots">全链路截图留痕（实时输出黑名单屏、点击红十字落点、详情核验与删除前后证据）</span>
-          </label>
-          <label class="checkbox-label">
-            <input id="chk-strict-dual" type="checkbox" checked>
-            <span id="t-strict-dual">严格双信号（必须同时命中「用户已注销」与「小红书号：(null)」，防昵称伪装误删）</span>
-          </label>
-          <label class="checkbox-label">
-            <input id="chk-skip-cached" type="checkbox" checked>
-            <span id="t-skip-cached">断点续跑：自动跳过此前已核验的活跃账号</span>
-          </label>
+          <div class="batch-hint">
+            预检查默认<strong>只读零删除</strong>并扫全表；核对勾选后再分批解除，单批达上限或遇验证码自动停机。
+          </div>
         </div>
 
         <div class="action-bar">
-          <button class="btn btn-primary" id="btn-scan" type="button">1. 预检查模式（只读提取核对清单）</button>
-          <button class="btn btn-danger-outline" id="btn-delete-selected" type="button" disabled>2. 核对后删除选中 (0)</button>
+          <button class="btn btn-primary" id="btn-scan" type="button">1. 预检查（只读找已注销）</button>
+          <button class="btn btn-danger-outline" id="btn-delete-selected" type="button" disabled>2. 解除勾选的已注销 (0)</button>
           <button class="btn btn-danger" id="btn-stop" type="button" disabled>立即停止</button>
           <button class="btn btn-ghost" id="btn-export-csv" type="button">导出 CSV 核对表</button>
           <button class="btn btn-ghost" id="btn-export-html" type="button">导出 HTML 留痕报告</button>
-          <button class="btn btn-ghost" id="btn-export-json" type="button">导出 JSON</button>
-          <button class="btn btn-ghost" id="btn-clear-cache" type="button">清空活跃缓存</button>
         </div>
 
         <div class="confirm-bar hidden" id="delete-confirm-bar">
@@ -128,6 +96,55 @@
             <button class="btn btn-ghost btn-sm" id="btn-confirm-delete-cancel" type="button">取消</button>
           </div>
         </div>
+
+        <details class="advanced-box" id="advanced-settings-box">
+          <summary>高级选项（核验上限、全量深度模式、延迟间隔、缓存与 JSON 导出）</summary>
+          <div class="advanced-body">
+            <div class="field-grid">
+              <label class="field">
+                <span id="t-label-scope">扫描范围（大名单效率）</span>
+                <select id="select-scope">
+                  <option value="fast_named">极速精准：仅点进列表显示「用户已注销」行复核（推荐）</option>
+                  <option value="full">全量深度：逐行点进所有未缓存用户头像核验</option>
+                </select>
+              </label>
+              <label class="field">
+                <span id="t-label-max-inspect">本轮最多核验详情人数（默认 200）</span>
+                <input id="input-max-inspect" type="number" min="1" max="1500" value="200">
+              </label>
+              <label class="field">
+                <span id="t-label-delay">删除后随机间隔 (ms)</span>
+                <div class="inline-pair">
+                  <input id="input-min-delay" type="number" min="500" max="15000" value="1500">
+                  <span>~</span>
+                  <input id="input-max-delay" type="number" min="800" max="20000" value="3000">
+                </div>
+              </label>
+              <div class="field">
+                <span>数据维护</span>
+                <div class="inline-pair">
+                  <button class="btn btn-ghost btn-sm" id="btn-export-json" type="button">导出 JSON</button>
+                  <button class="btn btn-ghost btn-sm" id="btn-clear-cache" type="button">清空活跃缓存</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="toggle-row">
+              <label class="checkbox-label">
+                <input id="chk-screenshots" type="checkbox" checked>
+                <span id="t-chk-shots">全链路截图留痕（实时输出黑名单屏、点击红十字落点、详情核验与删除前后证据）</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="chk-strict-dual" type="checkbox" checked>
+                <span id="t-strict-dual">严格双信号（必须同时命中「用户已注销」与「小红书号：(null)」，防昵称伪装误删）</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="chk-skip-cached" type="checkbox" checked>
+                <span id="t-skip-cached">断点续跑：自动跳过此前已核验的活跃账号</span>
+              </label>
+            </div>
+          </div>
+        </details>
       </div>
     </section>
 
@@ -142,7 +159,7 @@
       </div>
       <div class="stat-tile">
         <div class="stat-label" id="t-stat-checked">本次核验 / 上限</div>
-        <div class="stat-value" id="stat-checked">0 / 30</div>
+        <div class="stat-value" id="stat-checked">0 / 200</div>
       </div>
       <div class="stat-tile stat-ok">
         <div class="stat-label" id="t-stat-deactivated">确认已注销</div>
@@ -160,7 +177,7 @@
 
     <section class="op-banner" id="op-summary-banner">
       <div class="op-banner-text" id="op-summary-text">
-        安全护栏生效中：当前单次最多解除拉黑 <strong>5 人</strong>、单次最多核验 <strong>30 人</strong>（可在 Cindy 插件设置页或上方调整）。
+        安全护栏生效中：当前单次最多解除拉黑 <strong>5 人</strong>，预检查默认只读扫全表（核验上限 <strong>200 人</strong>，可在高级选项或插件设置页调整）。
       </div>
       <a class="op-banner-link" href="https://github.com/liangdong-ttm/cindy-xhs-blacklist-cleaner/issues">遇到问题？反馈 GitHub Issue ↗</a>
     </section>
@@ -221,10 +238,11 @@
         </div>
         <div class="toolbar">
           <div class="filter-group" id="filter-group">
-            <button class="chip active" data-filter="all" type="button">全部</button>
-            <button class="chip" data-filter="CONFIRMED_DEACTIVATED" type="button">确认已注销</button>
-            <button class="chip" data-filter="SUSPECTED_REVIEW" type="button">待核对</button>
-            <button class="chip" data-filter="ACTIVE" type="button">活跃</button>
+            <button class="chip active" data-filter="actionable" type="button">待处理 (0)</button>
+            <button class="chip" data-filter="CONFIRMED_DEACTIVATED" type="button">确认已注销 (0)</button>
+            <button class="chip" data-filter="SUSPECTED_REVIEW" type="button">待核对 (0)</button>
+            <button class="chip" data-filter="ACTIVE" type="button">活跃 (0)</button>
+            <button class="chip" data-filter="all" type="button">全部 (0)</button>
           </div>
           <button class="btn btn-ghost btn-sm" id="btn-select-deactivated" type="button">全选已注销</button>
           <button class="btn btn-ghost btn-sm" id="btn-select-none" type="button">清空勾选</button>
@@ -242,7 +260,7 @@
             </tr>
           </thead>
           <tbody id="results-tbody">
-            <tr><td colspan="5" class="empty-cell" id="t-empty-results">尚无扫描记录。点击「1. 扫描生成报告（只读）」开始采集黑名单用户与截图证据。</td></tr>
+            <tr><td colspan="5" class="empty-cell" id="t-empty-results">尚无记录。点击「1. 预检查（只读找已注销）」开始无损扫描并展示需处理的已注销账号。</td></tr>
           </tbody>
         </table>
       </div>

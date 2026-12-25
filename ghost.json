@@ -3,8 +3,8 @@
   "minCindyVersion": "0.1.200",
   "id": "xhs-blacklist-cleaner",
   "name": "小红书黑名单清理",
-  "version": "1.7.0",
-  "releaseNotes": "修复真实多百人黑名单实测暴露的 3 个关键问题（Issues #1 & #2）：1）修复 Mac 版小红书从个人主页「我」/首页自动寻路失败：适配无标签底部「标签页栏」并直击「我」页「设置」入口，同时防止把个人主页误判为他人详情页；2）修复预检查停在列表底部后「勾选解除拉黑」0 扫描直接结束：操作前用 AXRaise 强置顶窗口防滚轮被 Cindy 吞掉，底部未命中时自动滚回顶部从头检索，未找到明确报 SELECTED_TARGET_NOT_FOUND；3）修复跨屏多名「用户已注销」账号 rowKey 碰撞合并：改为基于最近正常邻居昵称的跨屏上下文锚点并展示「位于「xxx」下方」，精准只删你勾选的那一个；同时将大黑名单默认最大翻屏提升至 360 屏并限制轮询截图内存占用。",
+  "version": "1.8.0",
+  "releaseNotes": "大名单返回回顶防死循环重构 + 交互极简收口（最优可用态）：1）彻底修复「返回黑名单列表自动刷新回顶部」导致的重复计数（突破 1500 上限）或误判提前触底/无限循环：RollingBlacklistTracker 支持自动对齐已扫前缀与零重复唯一计数，返回回顶后自动快进跳过已浏览条目并接续上次进度；并在工具描述与手册中明令禁止 AI 用 cindy_computer + inspect_screen 手动循环翻页；2）控制台做减法瘦身：步骤 2 仅暴露「单次解除上限（默认 5 人）」与预检查/解除两大主按钮，高级项折叠收口，报告区默认展示「待处理（已注销 + 待核对）」视图并带实时分类计数；3）预检查默认核验上限提升至 200（默认扫全表不截断），新增 25 秒单条卡死/纯图形验证码紧急停机（TARGET_STALLED_OR_CAPTCHA）与 2 步寻路无变化即停保护；4）诊断包补齐 Mac 窗口/权限并自动附带脱敏控件树快照。",
   "entry": "main.js",
   "icon": "assets/icon.png",
   "settingsHtml": "settings.html",
@@ -74,7 +74,7 @@
     },
     {
       "name": "xhs_blacklist_inspect_screen",
-      "description": "只读探测当前小红书窗口（Mac 版 AX 无障碍树 / iPhone 镜像 OCR / Android UI 树），识别当前所处页面与黑名单/双信号状态。",
+      "description": "仅用于【单次】只读探测当前小红书窗口所处页面与状态。严禁把本工具与 cindy_computer / 手动滚动放进循环里逐屏扫描黑名单（极慢且会重复计数超过 1500 人）；批量扫描与清理请务必直接调用 xhs_blacklist_run_batch 或使用插件控制台。",
       "parameters": {
         "type": "object",
         "properties": {

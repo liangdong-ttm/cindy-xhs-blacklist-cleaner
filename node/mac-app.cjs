@@ -122,8 +122,9 @@ function buildLocationHint(prevAnchor, nextAnchor, slotOffset) {
  */
 function createRollingBlacklistTracker() {
   const stream = []; // [{ displayName, listLooksDeactivated, rowKey, anchor, locationHint }]
+  let lastResynced = false;
 
-  function findOverlap(rows) {
+  function findTailOverlap(rows) {
     if (stream.length === 0 || rows.length === 0) return 0;
     const maxCheck = Math.min(stream.length, rows.length);
     for (let k = maxCheck; k >= 1; k--) {
@@ -139,90 +140,180 @@ function createRollingBlacklistTracker() {
     return 0;
   }
 
+  /**
+   * Detect when Xiaohongshu refreshed / jumped the blacklist back to an earlier position
+   * (e.g. back to Row #1 after returning from a profile detail or IM unblock!).
+   * Returns the start index in `stream` where `rows` aligns, or -1 if this is a brand-new tail screen.
+   */
+  function findEarlierWindowStart(rows) {
+    if (stream.length === 0 || rows.length === 0) return -1;
+    // 1) Exact contiguous match of rows (length >= min(rows.length, 2)) anywhere earlier in stream
+    const minMatch = Math.min(rows.length, 2);
+    for (let start = 0; start <= stream.length - minMatch; start++) {
+      let matched = 0;
+      const limit = Math.min(rows.length, stream.length - start);
+      for (let i = 0; i < limit; i++) {
+        if (stream[start + i].displayName === rows[i].displayName) matched++;
+        else break;
+      }
+      if (matched >= minMatch && (matched === rows.length || start + matched < stream.length)) {
+        return start;
+      }
+    }
+    // 2) Tolerant match when 1 row was deleted inside the earlier window:
+    //    >= 2 distinct normal (non-deactivated) rows appear in ascending order within a small window in stream.
+    const normalPairs = [];
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].listLooksDeactivated) continue;
+      const idx = stream.findIndex((s) => !s.listLooksDeactivated && s.displayName === rows[i].displayName);
+      if (idx >= 0) normalPairs.push({ rowIdx: i, streamIdx: idx });
+    }
+    if (normalPairs.length >= 2) {
+      const first = normalPairs[0];
+      const second = normalPairs[1];
+      const rowGap = second.rowIdx - first.rowIdx;
+      const streamGap = second.streamIdx - first.streamIdx;
+      if (streamGap >= rowGap && streamGap <= rowGap + 2) {
+        return Math.max(0, first.streamIdx - first.rowIdx);
+      }
+    }
+    // 3) Single-row top screen matching stream[0]
+    if (rows.length === 1 && stream[0].displayName === rows[0].displayName) {
+      return 0;
+    }
+    return -1;
+  }
+
+  function appendNewRow(row, rows, rowIdx) {
+    let prevAnchor = '^TOP';
+    let slotOffset = 0;
+    for (let j = stream.length - 1; j >= 0; j--) {
+      const prev = stream[j];
+      if (!prev.listLooksDeactivated) {
+        prevAnchor = prev.displayName;
+        break;
+      }
+      if (prev.displayName === row.displayName) {
+        slotOffset++;
+      }
+    }
+    if (!row.listLooksDeactivated) {
+      let sameCount = 0;
+      for (let j = 0; j < stream.length; j++) {
+        if (stream[j].displayName === row.displayName) sameCount++;
+      }
+      slotOffset = sameCount;
+    }
+
+    let nextAnchor = '';
+    for (let k = rowIdx + 1; k < rows.length; k++) {
+      if (!rows[k].listLooksDeactivated) {
+        nextAnchor = rows[k].displayName;
+        break;
+      }
+    }
+
+    const rowKey = contextRowKey(prevAnchor, row.displayName, slotOffset);
+    const anchor = {
+      prevName: prevAnchor,
+      nextName: nextAnchor,
+      slotOffset,
+      globalIndex: stream.length,
+    };
+    const locationHint = buildLocationHint(prevAnchor, nextAnchor, slotOffset);
+    stream.push({
+      displayName: row.displayName,
+      listLooksDeactivated: Boolean(row.listLooksDeactivated),
+      rowKey,
+      anchor,
+      locationHint,
+    });
+    return { ...row, rowKey, anchor, locationHint };
+  }
+
   function resolveScreen(rawRows) {
     const rows = Array.isArray(rawRows) ? rawRows : [];
-    const overlap = findOverlap(rows);
+    lastResynced = false;
+
+    // 1) Normal downward scroll overlap with the tail of `stream`
+    const tailOverlap = findTailOverlap(rows);
+    if (tailOverlap > 0) {
+      const out = [];
+      for (let i = 0; i < tailOverlap; i++) {
+        const existing = stream[stream.length - tailOverlap + i];
+        out.push({
+          ...rows[i],
+          rowKey: existing.rowKey,
+          anchor: existing.anchor,
+          locationHint: existing.locationHint,
+        });
+      }
+      for (let i = tailOverlap; i < rows.length; i++) {
+        out.push(appendNewRow(rows[i], rows, i));
+      }
+      return out;
+    }
+
+    // 2) Top-refresh / jump-back detection: align against earlier part of `stream` WITHOUT double-counting!
+    const earlierStart = findEarlierWindowStart(rows);
+    if (earlierStart >= 0) {
+      lastResynced = earlierStart + rows.length < stream.length;
+      const out = [];
+      let cursor = earlierStart;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        // Look ahead up to 2 slots in stream in case an item was just deleted inside this window
+        let matchedIdx = -1;
+        for (let probe = cursor; probe < Math.min(stream.length, cursor + 3); probe++) {
+          if (stream[probe].displayName === row.displayName) {
+            matchedIdx = probe;
+            break;
+          }
+        }
+        if (matchedIdx >= 0) {
+          const existing = stream[matchedIdx];
+          out.push({
+            ...row,
+            rowKey: existing.rowKey,
+            anchor: existing.anchor,
+            locationHint: existing.locationHint,
+          });
+          cursor = matchedIdx + 1;
+        } else if (cursor >= stream.length) {
+          out.push(appendNewRow(row, rows, i));
+          cursor = stream.length;
+        } else {
+          // Unexpected newly inserted row in middle of earlier screen -> key by immediate local neighbor
+          const prevNormal = out.slice().reverse().find((r) => !r.listLooksDeactivated)?.displayName || '^TOP';
+          const rowKey = contextRowKey(prevNormal, row.displayName, 0);
+          out.push({
+            ...row,
+            rowKey,
+            anchor: { prevName: prevNormal, nextName: '', slotOffset: 0, globalIndex: cursor },
+            locationHint: buildLocationHint(prevNormal, '', 0),
+          });
+        }
+      }
+      return out;
+    }
+
+    // 3) First screen or fast-scroll gap beyond previous tail
     const out = [];
-
-    // Re-attach exact existing keys for overlapping rows from previous screen
-    for (let i = 0; i < overlap; i++) {
-      const existing = stream[stream.length - overlap + i];
-      out.push({
-        ...rows[i],
-        rowKey: existing.rowKey,
-        anchor: existing.anchor,
-        locationHint: existing.locationHint,
-      });
+    for (let i = 0; i < rows.length; i++) {
+      out.push(appendNewRow(rows[i], rows, i));
     }
-
-    // Compute context-anchored keys for newly revealed rows below the overlap
-    for (let i = overlap; i < rows.length; i++) {
-      const row = rows[i];
-      // Nearest preceding non-deactivated neighbor in the continuous global stream
-      let prevAnchor = '^TOP';
-      let slotOffset = 0;
-      for (let j = stream.length - 1; j >= 0; j--) {
-        const prev = stream[j];
-        if (!prev.listLooksDeactivated) {
-          prevAnchor = prev.displayName;
-          break;
-        }
-        if (prev.displayName === row.displayName) {
-          slotOffset++;
-        }
-      }
-      // Also handle duplicate active names right after the same anchor
-      if (!row.listLooksDeactivated) {
-        let sameCount = 0;
-        for (let j = 0; j < stream.length; j++) {
-          if (stream[j].displayName === row.displayName) sameCount++;
-        }
-        slotOffset = sameCount;
-      }
-
-      // Nearest following non-deactivated neighbor on the current screen
-      let nextAnchor = '';
-      for (let k = i + 1; k < rows.length; k++) {
-        if (!rows[k].listLooksDeactivated) {
-          nextAnchor = rows[k].displayName;
-          break;
-        }
-      }
-
-      const rowKey = contextRowKey(prevAnchor, row.displayName, slotOffset);
-      const anchor = {
-        prevName: prevAnchor,
-        nextName: nextAnchor,
-        slotOffset,
-        globalIndex: stream.length,
-      };
-      const locationHint = buildLocationHint(prevAnchor, nextAnchor, slotOffset);
-      const enriched = {
-        ...row,
-        rowKey,
-        anchor,
-        locationHint,
-      };
-      stream.push({
-        displayName: row.displayName,
-        listLooksDeactivated: Boolean(row.listLooksDeactivated),
-        rowKey,
-        anchor,
-        locationHint,
-      });
-      out.push(enriched);
-    }
-
     return out;
   }
 
   function reset() {
     stream.length = 0;
+    lastResynced = false;
   }
 
   return {
     resolveScreen,
     reset,
+    wasResynced: () => lastResynced,
     getStreamLength: () => stream.length,
   };
 }
@@ -867,10 +958,44 @@ function createMacAppClient() {
   };
 }
 
+const SANITIZED_UI_WHITELIST_RE =
+  /^(黑名单|黑名单管理|已拉黑用户|Blacklist|隐私设置|隐私|Privacy|设置|Settings|我|Me|首页|发现|市集|消息|标签页栏|Tab Bar|编辑资料|菜单|更多|更多设置|返回|navi back|关闭|取消|确认|确定|私信|发私信|发消息|Message|关注|已关注|互相关注|解除拉黑|取消拉黑|移出黑名单|Unblock|加入黑名单|清空聊天记录|举报|聊天设置|icon message more|用户已注销|账号已注销|已注销|小红书号[：:]\s*\(?null\)?|登录|手机号登录|一键登录|青少年模式|我知道了|暂不更新|稍后再说|立即更新|笔记|视频|去发布)$/i;
+
+/**
+ * Produce a privacy-safe snapshot of interactive/header AX controls for GitHub Issue diagnostics.
+ * Keeps ONLY whitelisted system UI labels; all user nicknames/content are replaced with "<redacted>".
+ */
+function sanitizeAxControls(nodes, maxCount = 40) {
+  const allowedRoles = new Set(['AXButton', 'AXHeading', 'AXGroup', 'AXCheckBox', 'AXSwitch', 'AXSheet', 'AXDialog']);
+  const out = [];
+  for (const n of nodes || []) {
+    if (!n || !allowedRoles.has(n.role)) continue;
+    if (typeof n.relCy === 'number' && (n.relCy < -0.05 || n.relCy > 1.05)) continue;
+    const raw = nodeText(n);
+    const label = !raw
+      ? ''
+      : SANITIZED_UI_WHITELIST_RE.test(raw)
+      ? raw
+      : `<redacted len=${raw.length}>`;
+    if (!label && n.role === 'AXGroup') continue;
+    out.push({
+      role: n.role,
+      label,
+      value: n.role === 'AXCheckBox' || n.role === 'AXSwitch' ? String(n.value ?? '') : undefined,
+      relCx: typeof n.relCx === 'number' ? Number(n.relCx.toFixed(3)) : null,
+      relCy: typeof n.relCy === 'number' ? Number(n.relCy.toFixed(3)) : null,
+      relW: typeof n.relLeft === 'number' && typeof n.relRight === 'number' ? Number((n.relRight - n.relLeft).toFixed(3)) : null,
+    });
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
 module.exports = {
   createMacAppClient,
   createRollingBlacklistTracker,
   contextRowKey,
+  sanitizeAxControls,
   detectMacRisk,
   parseMacBlacklistRows,
   parseMacProfileDetail,

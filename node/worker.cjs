@@ -406,6 +406,10 @@ async function handleRequest(request) {
 
     const stats = job.stats || {};
     const recentLogs = (job.logs || []).slice(-25).map((l) => `[${l.at || ''}] (${l.level || 'info'}) ${l.message || ''}`);
+    const sanitizedControls = Array.isArray(liveInspect?.sanitizedControls)
+      ? liveInspect.sanitizedControls.slice(0, 40)
+      : null;
+
     const envSummary = {
       pluginVersion: PLUGIN_VERSION,
       platform: process.platform,
@@ -413,6 +417,15 @@ async function handleRequest(request) {
       osRelease: os.release(),
       nodeVersion: process.version,
       driver: driverStatus?.driver || params.driver || 'auto',
+      macAppWindow: driverStatus?.macApp?.window || null,
+      macAppPermissions: driverStatus?.macApp
+        ? {
+            found: driverStatus.macApp.found,
+            accessibilityGranted: driverStatus.macApp.accessibilityGranted,
+            screenRecordingGranted: driverStatus.macApp.screenRecordingGranted,
+            sckSupported: driverStatus.macApp.sckSupported,
+          }
+        : null,
       mirrorWindow: driverStatus?.mirror?.window || null,
       mirrorPermissions: driverStatus?.mirror
         ? {
@@ -424,8 +437,24 @@ async function handleRequest(request) {
         : null,
       adbDevices: driverStatus?.devices || null,
       currentDetectedPage: liveInspect?.detectedPage || null,
+      axNodeCount: liveInspect?.axNodeCount ?? null,
+      sanitizedControls,
       settings: params.settings || null,
     };
+
+    const controlsSection =
+      sanitizedControls && sanitizedControls.length > 0
+        ? [
+            ``,
+            `## 当前页面脱敏控件快照（仅含系统按钮/标题角色与相对坐标，已自动脱敏用户昵称）`,
+            '```text',
+            ...sanitizedControls.slice(0, 25).map(
+              (c) =>
+                `[${c.role}] "${c.label}"${c.value !== undefined && c.value !== '' ? ` val=${c.value}` : ''} rel=(${c.relCx}, ${c.relCy}) w=${c.relW}`
+            ),
+            '```',
+          ]
+        : [];
 
     const issueTitle = `[Bug] ${job.stopReason || liveInspect?.detectedPage || '使用异常'} (v${PLUGIN_VERSION})`;
     const markdown = [
@@ -439,24 +468,30 @@ async function handleRequest(request) {
       `- 插件版本：\`v${PLUGIN_VERSION}\``,
       `- 系统与运行时：\`${process.platform} ${process.arch} (${os.release()}) / Node ${process.version}\``,
       `- 控制引擎：\`${envSummary.driver}\``,
+      envSummary.macAppWindow
+        ? `- Mac 版小红书窗口：\`${envSummary.macAppWindow.owner || 'rednote'}\` (${Math.round(envSummary.macAppWindow.width || 0)}×${Math.round(envSummary.macAppWindow.height || 0)}) · 辅助功能 \`${envSummary.macAppPermissions?.accessibilityGranted}\` · 录屏 \`${envSummary.macAppPermissions?.screenRecordingGranted}\``
+        : null,
       `- 当前识别页面：\`${envSummary.currentDetectedPage || '未知'}\``,
       `- 最近任务状态：\`${job.status || 'idle'}\` / 停止原因：\`${job.stopReason || '-'}\`${job.error ? ` / 错误：\`${job.error}\`` : ''}`,
       `- 本次操作数量：扫描 \`${stats.listedTotal || 0}\` 行 · 核验 \`${stats.checked || 0}\` 人 · 确认已注销 \`${stats.deactivated || 0}\` 人 · 解除拉黑 \`${stats.unblocked || 0}\` 人 · 异常 \`${stats.errors || 0}\``,
       params.settings
-        ? `- 当前安全设置：单批解除上限 \`${params.settings.batchRemoveLimit ?? 5}\` 人 / 单次核验上限 \`${params.settings.maxInspect ?? 30}\` 人 / 严格双信号 \`${params.settings.strictDualSignal !== false}\``
+        ? `- 当前安全设置：单批解除上限 \`${params.settings.batchRemoveLimit ?? 5}\` 人 / 单次核验上限 \`${params.settings.maxInspect ?? 200}\` 人 / 严格双信号 \`${params.settings.strictDualSignal !== false}\``
         : `- 当前安全设置：默认配置`,
       ``,
       `## 附件截图清单（上传前请自行检查是否需要打码隐私昵称/头像）`,
       ...(savedScreenshots.length > 0
         ? savedScreenshots.map((s) => `- \`${s.filename}\` — ${s.label}`)
         : ['- （当前无自动截屏，请手动粘贴手机/控制台截图）']),
+      ...controlsSection,
       ``,
       `## 最近运行日志`,
       '```text',
       ...(recentLogs.length > 0 ? recentLogs : ['(暂无任务运行日志)']),
       '```',
       '',
-    ].join('\n');
+    ]
+      .filter((line) => line !== null)
+      .join('\n');
 
     fs.writeFileSync(path.join(bundleDir, 'issue-body.md'), markdown, 'utf8');
     fs.writeFileSync(

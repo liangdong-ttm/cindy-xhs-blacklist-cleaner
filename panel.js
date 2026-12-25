@@ -12,7 +12,7 @@
   let auditFrames = [];
   let seenAuditIds = new Set();
   let selectedKeys = new Set();
-  let currentFilter = 'all';
+  let currentFilter = 'actionable';
   let currentAuditFilter = 'all';
   let lightboxFrames = [];
   let lightboxIndex = 0;
@@ -228,7 +228,7 @@
       adbPath: $('input-adb-path').value.trim(),
       serial: $('select-device').value,
       scanScope: $('select-scope').value,
-      maxInspect: Math.max(1, Math.min(1500, Number($('input-max-inspect').value) || 30)),
+      maxInspect: Math.max(1, Math.min(1500, Number($('input-max-inspect').value) || 200)),
       batchRemoveLimit: Math.max(1, Math.min(50, Number($('input-batch-remove').value) || 5)),
       minDelayMs: Number($('input-min-delay').value) || 1500,
       maxDelayMs: Number($('input-max-delay').value) || 3000,
@@ -263,8 +263,13 @@
       EMPTY_OR_END_OF_LIST: isEn ? 'List empty or end reached' : '黑名单为空或已至底部',
       ALL_SELECTED_DELETED: isEn ? 'All selected unblocked' : '已勾选目标全部解除完成',
       BATCH_REMOVE_LIMIT_REACHED: isEn ? 'Batch safety cap reached' : '已达单批安全上限自动暂停',
-      MAX_INSPECT_REACHED: isEn ? 'Inspect limit reached' : '已达单轮核验上限',
+      MAX_INSPECT_REACHED: isEn
+        ? 'Inspect cap reached (list not finished — raise cap in Advanced Options)'
+        : '已达单轮核验上限（列表尚未到底，可在高级选项调高上限后继续）',
       MAX_SCROLLS_REACHED: isEn ? 'Max scroll cap reached' : '已达最大翻屏上限',
+      TARGET_STALLED_OR_CAPTCHA: isEn
+        ? 'Stalled or visual captcha suspected — halted safely'
+        : '疑似遇到图形验证码或页面卡死，已紧急停机保护',
       SELECTED_TARGET_NOT_FOUND: isEn
         ? 'Selected target not found — re-run precheck to refresh'
         : '未定位到剩余已勾选目标，建议重新运行预检查刷新清单',
@@ -583,19 +588,61 @@
     }
   }
 
+  function updateFilterChipCounts() {
+    const fg = $('filter-group');
+    if (!fg) return;
+    let deact = 0;
+    let susp = 0;
+    let active = 0;
+    for (const it of reportItems) {
+      if (it.verdict === 'CONFIRMED_DEACTIVATED') deact++;
+      else if (it.verdict === 'SUSPECTED_REVIEW') susp++;
+      else if (it.verdict === 'ACTIVE') active++;
+    }
+    const actionable = deact + susp;
+    const labels = isEn
+      ? {
+          actionable: `Actionable (${actionable})`,
+          CONFIRMED_DEACTIVATED: `Deactivated (${deact})`,
+          SUSPECTED_REVIEW: `Review (${susp})`,
+          ACTIVE: `Active (${active})`,
+          all: `All (${reportItems.length})`,
+        }
+      : {
+          actionable: `待处理 (${actionable})`,
+          CONFIRMED_DEACTIVATED: `确认已注销 (${deact})`,
+          SUSPECTED_REVIEW: `待核对 (${susp})`,
+          ACTIVE: `活跃 (${active})`,
+          all: `全部 (${reportItems.length})`,
+        };
+    for (const chip of fg.querySelectorAll('.chip')) {
+      const key = chip.dataset.filter;
+      if (labels[key]) chip.textContent = labels[key];
+    }
+  }
+
   function renderTable() {
+    updateFilterChipCounts();
     const tbody = $('results-tbody');
     tbody.innerHTML = '';
-    const filtered = currentFilter === 'all'
-      ? reportItems
-      : reportItems.filter((it) => it.verdict === currentFilter);
+    const filtered =
+      currentFilter === 'all'
+        ? reportItems
+        : currentFilter === 'actionable'
+        ? reportItems.filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED' || it.verdict === 'SUSPECTED_REVIEW')
+        : reportItems.filter((it) => it.verdict === currentFilter);
 
     if (filtered.length === 0) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
       td.colSpan = 5;
       td.className = 'empty-cell';
-      td.textContent = isEn ? 'No matching items.' : '当前筛选条件下暂无记录。';
+      td.textContent =
+        currentFilter === 'actionable' && reportItems.length > 0
+          ? (isEn
+              ? `Scanned ${reportItems.length} accounts — 0 deactivated accounts found. Click "All" to view active rows.`
+              : `已扫描 ${reportItems.length} 人，暂未发现已注销或待核对账号（点击「全部」可查看活跃列表）。`)
+          : (isEn ? 'No matching items.' : '当前筛选条件下暂无记录。');
       tr.appendChild(td);
       tbody.appendChild(tr);
       updateSelectionUi();
@@ -945,8 +992,9 @@
         const proofImgs = (it.proofShots || [])
           .map((p) => `<div style="display:inline-block;margin:2px;text-align:center"><img src="${p.imageDataUrl}" style="height:110px;border-radius:6px;border:1px solid #ddd;display:block"><div style="font-size:10px;color:#555;max-width:84px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(p.label || p.stage)}</div></div>`)
           .join('');
+        const locLine = it.locationHint ? `<div style="color:#666;font-size:11px">${escapeHtml(it.locationHint)}</div>` : '';
         return `<tr>
-          <td><strong>${escapeHtml(it.displayName || it.rowKey)}</strong>${listImg}</td>
+          <td><strong>${escapeHtml(it.displayName || it.rowKey)}</strong>${locLine}${listImg}</td>
           <td>${profImg}</td>
           <td><b>${escapeHtml(it.verdict)}</b><div style="color:#666;font-size:12px">${escapeHtml(ev)}</div></td>
           <td><div><b>${escapeHtml(it.actionTaken || '-')}</b></div><div style="margin-top:4px">${proofImgs || '-'}</div></td>
@@ -990,10 +1038,11 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
 
   function exportCsvReport() {
     const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const headers = ['序号', '黑名单昵称', '列表疑似已注销', '详情核验结论', '小红书号', '判定依据', '执行状态'];
+    const headers = ['序号', '黑名单昵称', '列表位置锚点', '列表疑似已注销', '详情核验结论', '小红书号', '判定依据', '执行状态'];
     const rows = reportItems.map((it, idx) => [
       idx + 1,
       it.displayName || it.rowKey || '',
+      it.locationHint || '',
       it.listLooksDeactivated ? '是' : '否',
       it.verdict || '',
       it.signals?.redIdValue || it.signals?.redIdRawText || '',
