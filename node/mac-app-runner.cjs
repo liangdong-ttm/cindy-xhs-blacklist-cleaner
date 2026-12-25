@@ -568,7 +568,40 @@ function createMacAppRunner(macClient, opts = {}) {
     return { changed, waitMs, sawSpinner, isEndBanner };
   }
 
+  /**
+   * Fast O(1) rewind to Row #1 of Blacklist on Mac Xiaohongshu:
+   * Clicking "navi back" -> "黑名单" in Privacy Settings resets even a 1,500-row list back to Row #1 in <1s!
+   * Falls back to upward scrolling if the previous page wasn't Privacy Settings.
+   */
+  async function reenterBlacklistAtTop(params, job, backButton) {
+    if (!backButton) return false;
+    await clickBack(backButton);
+    await sleep(450);
+    const mid = await macClient.inspect({ includeShot: false });
+    if (!mid || !mid.ok) return false;
+    const route = detectMacXiaohongshuPage(mid.nodes || [], params);
+    if (route.page === 'privacy_settings' && route.action === 'click' && route.absTap) {
+      await macClient.clickAbs(route.absTap.x, route.absTap.y);
+      await sleep(700);
+      return true;
+    }
+    if (route.page !== 'blacklist_list') {
+      await navigateToBlacklist(params, job, 8);
+    }
+    return false;
+  }
+
   async function scrollBackToTop(params, job, maxUpScrolls = 45) {
+    if (!isMockClock) {
+      const curSnap = await macClient.inspect({ includeShot: false });
+      if (curSnap && curSnap.ok) {
+        const curInfo = parseMacBlacklistRows(curSnap.nodes || [], params);
+        if (curInfo.isBlacklistPage && curInfo.backButton) {
+          const reentered = await reenterBlacklistAtTop(params, job, curInfo.backButton);
+          if (reentered) return true;
+        }
+      }
+    }
     let prevTopSig = '';
     let sameCount = 0;
     for (let i = 0; i < maxUpScrolls; i++) {
@@ -651,6 +684,21 @@ function createMacAppRunner(macClient, opts = {}) {
     try {
       await macClient.focus();
       await sleep(220);
+
+      // For a fresh precheck, if Mac Xiaohongshu is ALREADY on blacklist_list (possibly scrolled to bottom from a prior run!),
+      // do an O(1) back-to-Privacy-Settings -> re-enter Blacklist so we ALWAYS start cleanly from Row #1!
+      if (isReadOnlyPrecheck && !isMockClock) {
+        const initSnap = await macClient.inspect({ includeShot: false });
+        if (initSnap && initSnap.ok) {
+          const initInfo = parseMacBlacklistRows(initSnap.nodes || [], params);
+          if (initInfo.isBlacklistPage && initInfo.backButton) {
+            const resetOk = await reenterBlacklistAtTop(params, job, initInfo.backButton);
+            if (resetOk) {
+              pushLog(job, 'info', '[DEBUG·从头校准] 已自动重进黑名单页，确保从第 1 人开始完整预检查');
+            }
+          }
+        }
+      }
 
       while (!job.stopRequested) {
         if (job.stats.checked >= maxInspect) {

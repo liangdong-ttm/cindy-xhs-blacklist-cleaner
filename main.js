@@ -151,8 +151,8 @@ cindy.onHostMessage(async function (msg) {
         ? Boolean(args.strictDualSignal)
         : saved.strictDualSignal !== false;
 
-      const result = await callWorker(
-        'blacklist/run_batch',
+      const startRes = await callWorker(
+        'blacklist/start',
         {
           driver: args.driver || saved.driver || 'auto',
           adbPath: args.adbPath || saved.adbPath || '',
@@ -169,10 +169,19 @@ cindy.onHostMessage(async function (msg) {
             ? args.cachedActiveKeys
             : (saved.skipCachedActive !== false && Array.isArray(saved.cachedActiveKeys) ? saved.cachedActiveKeys : []),
         },
-        { callId: msg.callId, timeoutMs: 480000, maxTotalMs: 600000 }
+        { callId: msg.callId, timeoutMs: 45000 }
       );
 
-      const job = result && result.job ? result.job : {};
+      // Poll job_status with short per-RPC timeout (well within Cindy's 1000-120000ms cap)
+      // so 300~1500-user runs (2~10+ min) NEVER hit the 120s single-RPC limit!
+      let job = startRes && startRes.job ? startRes.job : {};
+      const pollDeadline = Date.now() + 900000;
+      while (job && job.status === 'running' && Date.now() < pollDeadline) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const stRes = await callWorker('blacklist/job_status', {}, { callId: msg.callId, timeoutMs: 30000 });
+        if (stRes && stRes.job) job = stRes.job;
+      }
+
       const st = job.stats || {};
       const dbg = job.debugSummary || null;
       const isPrecheck = mode !== 'clean';
@@ -198,12 +207,39 @@ cindy.onHostMessage(async function (msg) {
           (job.stopReason ? `（${job.stopReason}）` : ''),
       };
 
+      // Compact LLM-friendly payload (strip heavy base64 images & omit bulky active rows; full screenshots remain in Console & Diagnostics)
+      const actionableItems = (Array.isArray(job.items) ? job.items : [])
+        .filter((it) => it && it.verdict !== 'ACTIVE')
+        .map((it) => ({
+          rowKey: it.rowKey,
+          displayName: it.displayName,
+          locationHint: it.locationHint || null,
+          verdict: it.verdict,
+          reason: it.reason,
+          signals: it.signals || null,
+          actionTaken: it.actionTaken,
+          error: it.error || null,
+          hasScreenshots: Boolean(it.listScreenshot || it.profileScreenshot || (it.proofShots && it.proofShots.length)),
+        }));
+
       await cindy.send({
         type: 'tool-result',
         callId: msg.callId,
         ok: true,
         result: {
-          ...result,
+          driver: startRes && startRes.driver ? startRes.driver : 'mac_app',
+          job: {
+            jobId: job.jobId,
+            mode: job.mode,
+            status: job.status,
+            stopReason: job.stopReason,
+            error: job.error,
+            stats: st,
+            metrics: job.metrics || null,
+            actionableItems,
+            totalItemsCount: Array.isArray(job.items) ? job.items.length : 0,
+            logs: Array.isArray(job.logs) ? job.logs.slice(-40) : [],
+          },
           debugLogPath: job.debugLogPath || (dbg && dbg.debugLogPath) || null,
           debugSummary: dbg,
           operationSummary,
