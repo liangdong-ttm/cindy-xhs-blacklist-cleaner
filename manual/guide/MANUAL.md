@@ -1,24 +1,94 @@
-# 小红书黑名单清理操作手册（v1.2.0）
+# 小红书黑名单清理 · AI 操作手册（v1.6.0）
 
-## 支持引擎
+本手册面向调用本插件的 **Cindy AI 助手**。请按以下简洁、零卡点的标准流程协助用户安全完成「预检查核对 → 分批解除已注销账号拉黑」，不要跳过安全护栏。
 
-1. **`iphone_mirror`（macOS 15+ 推荐 iPhone 用户）**：
-   - 依赖系统自带「iPhone 镜像」窗口，底层通过随包 `node/iphone-mirror.swift` 调用 `screencapture`、Apple Vision 中文 OCR 与 CoreGraphics 连续触控板滚动实现，零外部依赖、零 AI Token 消耗。
-   - 首次调用会自动将 `iphone-mirror.swift` 编译缓存至临时目录（约 5–10 秒），后续单帧识别耗时约 100–250ms。
-   - 需在 macOS「系统设置 → 隐私与安全性」中为 Cindy / 终端授予「屏幕录制」与「辅助功能」权限，且保持「iPhone 镜像」窗口可见（不最小化）。
-2. **`adb`（Android 真机 / 电脑模拟器）**：
-   - 自动复用 Cindy 托管 `android-platform-tools`、Android SDK 或系统 `PATH` 中的 `adb`。
-   - 小米/红米 MIUI/HyperOS 需在开发者选项额外开启「USB 调试（安全设置）」，否则 `input tap` 会报 `INJECT_EVENTS`。
+---
 
-## 核心流程
+## 一、平台优先级（请主动这样建议用户）
 
-1. 先调用 `xhs_blacklist_device_status`（`driver: "auto" | "iphone_mirror" | "adb"`）检查镜像窗口权限或已连 Android 设备。
-2. 确认手机已停留在小红书 **我 → 设置 → 隐私设置 → 黑名单** 后，调用 `xhs_blacklist_inspect_screen` 只读核实当前页识别与列表行。
-3. 首次运行必须先以 `mode: "scan"`、`maxInspect: 10` 只读扫描，核验详情页双信号（`用户已注销` + `小红书号：(null)`）后再执行清理。
-4. 1500 人大规模黑名单强烈建议在插件工作台面板运行：支持列表+详情页截图采集、已注销自动置顶审核、勾选后批量删除、导出独立 HTML/JSON 报告以及跨轮次活跃账号缓存断点续跑。
+1. **首选推荐：Mac 版小红书 App（`driver: "mac_app"`）**
+   - Apple Silicon Mac 直接在 App Store 安装并打开「小红书」登录即可，**无需连接手机或数据线**。
+   - 底层读取 macOS 原生无障碍树（`AXUIElement`）：**零 OCR 错字、完全无视窗口任意缩放或拖动、直接读「加入黑名单」开关真值（`1`/`0`）**，速度最快、最稳。
+2. **次选支持：macOS + iPhone 镜像（`driver: "iphone_mirror"`）**
+   - 适合没有安装 Mac 版小红书、或需要直接操作 iPhone 上账号的用户（需 macOS 15+ 打开系统自带「iPhone 镜像」并解锁，不最小化）。
+   - 底层用 `ScreenCaptureKit` 内存抓屏 + Apple Vision 中文 OCR + 连续触控板滚动 + 开关红/灰像素色值校验，零 AI Token 消耗。
+3. **占位支持：Android ADB（`driver: "adb"`，实验性占位）**
+   - 当前仅保留基础 ADB 协议占位实现，**尚未做多品牌安卓真机完整验收**。如用户是 Mac，请明确优先建议用 **Mac 版小红书** 或 **iPhone 镜像**；如用户坚持试用安卓，请先用 `precheck` 只读测试并告知属于实验性占位。
 
-## 风控与异常处理
+> `driver: "auto"` 在 macOS 会按 **`mac_app` → `iphone_mirror` → `adb`** 自动优选。
 
-- 返回 `RISK_CONTROL_DETECTED`：立刻停机，等待用户在手机上手动处理验证或休息后再继续。
-- 返回 `SUSPECTED_REVIEW`：仅命中单一信号（如缺小红书号或名称未匹配），遵循 Fail-Closed 不自动移除，留给用户人工勾选确认。
-- iPhone 镜像窗口若被遮挡或锁屏，会触发画面识别失败并自动停止，恢复解锁后可直接断点续跑。
+---
+
+## 二、4 条铁律（必须遵守）
+
+1. **首次或同事试跑必须先走「预检查模式（`mode: "precheck"`，只读零删除）」**：
+   - 先只读提取黑名单数据与「用户已注销 + 小红书号：(null)」双信号清单，把结果清晰列给用户核对。
+2. **绝不未经用户明确确认就调用 `mode: "clean"`**：
+   - 只有在用户看完预检查清单、明确说出“确认删除/解除拉黑”后，才执行清理。
+3. **严格遵守单批安全上限并汇报操作数量**：
+   - 尊重用户在 Cindy 插件设置页配置的 `batchRemoveLimit`（默认 **5 人/批**，防误操作与防风控），每次工具返回后务必向用户汇报 `operationSummary.progressText`（本次扫描行数、核验人数、确认已注销人数、实际解除拉黑人数 / 上限）。
+4. **任何识别/点击异常立即走 Issue 反馈 Skill**：
+   - 不要死循环瞎点！遇到卡点时直接引导或执行随包 Skill **`/xhs-blacklist-report-issue`**（调用 `xhs_blacklist_collect_diagnostics` 导出脱敏日志 + 红十字截图 + GitHub Issue 链接）。
+
+---
+
+## 三、极简 4 步标准对话流程
+
+### 第 1 步：检查环境与权限（只读）
+调用 `xhs_blacklist_device_status({ driver: "auto" })`：
+- 若未打开 Mac 版小红书且未打开 iPhone 镜像：一句话引导用户「推荐直接打开 Mac 版小红书并登录（或打开 iPhone 镜像），准备好告诉我即可」。
+- 若返回权限缺失，直接给出精准路径（不要让用户猜）：
+  - `ACCESSIBILITY_DENIED` → 「请打开 macOS **系统设置 → 隐私与安全性 → 辅助功能**，勾选允许 **Cindy**，然后重启 Cindy。」
+  - `SCREEN_RECORDING_DENIED` → 「请打开 macOS **系统设置 → 隐私与安全性 → 屏幕录制与系统音频录制**，勾选允许 **Cindy**，然后重启 Cindy。」
+- 顺便告知用户当前生效的单批上限（来自返回的 `effectiveSettings.batchRemoveLimit`，默认 5 人），如需修改可在 Cindy 侧边栏「插件 → 小红书黑名单清理」设置区直接调。
+
+### 第 2 步：探测当前页面（只读）
+调用 `xhs_blacklist_inspect_screen({ driver: "auto" })`：
+- 若 `detectedPage === "blacklist_list"`：已在黑名单页，可直接进入第 3 步。
+- 若不在黑名单页（例如在「首页 / 我 / 设置 / 隐私设置」）：
+  - **好消息**：`mac_app` 与 `iphone_mirror` 均内置**全页面自动寻路**（自动沿 `首页 → 我 → ☰ → 设置 → 隐私设置 → 黑名单` 找回），直接跑第 3 步即可；如果处于登录页或陌生 App，请让用户先登录小红书。
+- 若 `detectedPage === "mirror_paused"`：提醒用户点亮 iPhone 镜像并点「继续」。
+
+### 第 3 步：运行「预检查模式（只读零删除）」（核心必跑）
+调用：
+```json
+{
+  "driver": "auto",
+  "mode": "precheck",
+  "scanScope": "fast_named",
+  "maxInspect": 30
+}
+```
+- **此模式底层硬锁零删除**，只扫描黑名单并对显示「用户已注销」的行点进详情页做双信号复核（同时命中 **`用户已注销`** + **`小红书号：(null)`**）。
+- 返回后，用简洁表格向用户汇报：
+  1. 本次共扫描黑名单多少人、核验详情多少人、确认已注销多少人、**实际删除 0 人（预检查只读）**；
+  2. 列出确认已注销与待复核（`SUSPECTED_REVIEW`）条目；
+  3. 提示用户：**「核对无误后告诉我“确认清理”，我将按单批上限（默认 5 人）安全解除拉黑；若黑名单人数很多、想边看截图边勾选并导出 CSV/HTML 核对表，推荐直接在插件控制台面板里操作。」**
+
+### 第 4 步：用户明确确认后，分批安全解除拉黑
+仅在用户明确授权后调用：
+```json
+{
+  "driver": "auto",
+  "mode": "clean",
+  "scanScope": "fast_named"
+}
+```
+- 不传 `batchRemoveLimit` 时自动读取用户设置页的上限（默认 **5 人**）。
+- 底层对已注销账号自动执行真实可用路径：**进入详情双信号复核 → 点击 `私信 / 发私信` → 点击右上角 `...`（Mac 版为 `icon message more`）→ 关闭 `加入黑名单` 开关并校验状态关闭 → 自动返回黑名单**。
+- 完成后明确播报本轮实际解除拉黑人数（如 `本次已解除拉黑 5 / 5 人，已达安全上限自动暂停`），询问是否继续下一批。
+
+---
+
+## 四、常见异常速查（零卡点处理）
+
+| 状态码 / 现象 | AI 标准应对 |
+|---|---|
+| `MAC_XHS_WINDOW_NOT_FOUND` | 提醒用户打开 Mac 版小红书并保持窗口可见（不要最小化到程序坞）；或改用 iPhone 镜像。 |
+| `ACCESSIBILITY_DENIED` | 引导至「系统设置 → 隐私与安全性 → 辅助功能」勾选 Cindy 并重启。 |
+| `SCREEN_RECORDING_DENIED` | 引导至「系统设置 → 隐私与安全性 → 屏幕录制」勾选 Cindy 并重启。 |
+| `MIRROR_PAUSED` / `MIRROR_ASLEEP` | iPhone 镜像闲置息屏或断开，请点亮窗口并点「继续」后重跑（自动断点续跑）。 |
+| `RISK_CONTROL_DETECTED` | **立即停止**，告知触发小红书滑块/频控提示，请用户手动处理并休息后再调小单批上限继续。 |
+| `SUSPECTED_REVIEW` | 仅命中单信号（防改名伪装误删），绝不自动移除，请用户在控制台查看截图后人工决定。 |
+| `ADB_NOT_FOUND` / `NO_DEVICE` | 告知 Android 当前为占位支持，优先建议改用 Mac 版小红书或 iPhone 镜像。 |
+| 其它卡死 / 点击偏移 / 找不到按钮 | 立即调用 `xhs_blacklist_collect_diagnostics`（或按 `/xhs-blacklist-report-issue` Skill），打包脱敏日志与红十字截图，引导用户核对隐私后提交到 `liangdong-ttm/cindy-xhs-blacklist-cleaner` Issues。 |

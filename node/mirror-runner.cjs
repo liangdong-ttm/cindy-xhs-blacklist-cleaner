@@ -509,11 +509,12 @@ function createMirrorRunner(mirrorClient, options = {}) {
   }
 
   async function runJobLoop(job, params) {
-    const mode = params.mode || 'scan';
+    const rawMode = String(params.mode || 'precheck');
+    const mode = rawMode === 'clean' || rawMode === 'delete_selected' ? rawMode : 'precheck';
     const scanScope = params.scanScope || 'fast_named';
     const captureScreenshots = params.captureScreenshots !== false;
-    const maxInspect = Math.max(1, Math.min(1500, Number(params.maxInspect || 100)));
-    const batchRemoveLimit = Math.max(1, Math.min(200, Number(params.batchRemoveLimit || 20)));
+    const maxInspect = Math.max(1, Math.min(1500, Number(params.maxInspect || 30)));
+    const batchRemoveLimit = Math.max(1, Math.min(50, Number(params.batchRemoveLimit || 5)));
     const maxScrolls = Math.max(1, Math.min(400, Number(params.maxScrolls || 220)));
     const minDelayMs = Math.max(500, Number(params.minDelayMs || 1500));
     const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs || 3000));

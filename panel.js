@@ -193,8 +193,8 @@
         : '请先在 Mac 打开系统自带的「iPhone 镜像」并进入小红书 <strong>我 → 设置 → 隐私设置 → 黑名单</strong>，保持窗口可见且授予「屏幕录制」与「辅助功能」权限。';
     } else {
       hint.innerHTML = isEn
-        ? 'Open Xiaohongshu <strong>Me → Settings → Privacy → Blacklist</strong> on Android. Xiaomi/Redmi devices also require "USB Debugging (Security Settings)" to allow simulated taps.'
-        : '先在小红书进入 <strong>我 → 设置 → 隐私设置 → 黑名单</strong>。小米/红米手机需在开发者选项中开启「USB 调试（安全设置）」，否则仅可读取无法模拟点击（亦可用电脑安卓模拟器）。';
+        ? '<strong>Experimental placeholder:</strong> Android ADB has not yet been fully verified across devices. Mac users should prefer the Mac Xiaohongshu App or iPhone Mirroring.'
+        : '<strong>实验性占位支持：</strong>Android ADB 尚未做多机型完整验收。Mac 用户强烈建议优先切换「Mac 版小红书」或「iPhone 镜像」；如试用安卓请先跑「预检查模式（只读）」。';
     }
   }
 
@@ -725,7 +725,7 @@
         : { ...item, proofShots: mergedProofs };
       map.set(item.rowKey, merged);
 
-      if (jobMode === 'scan' && merged.verdict === 'CONFIRMED_DEACTIVATED' && merged.actionTaken !== 'unblocked') {
+      if ((jobMode === 'precheck' || jobMode === 'scan') && merged.verdict === 'CONFIRMED_DEACTIVATED' && merged.actionTaken !== 'unblocked') {
         selectedKeys.add(merged.rowKey);
       }
       if (merged.actionTaken === 'unblocked') {
@@ -852,7 +852,25 @@
     }
   }
 
-  async function startDeleteSelected() {
+  function promptDeleteSelected() {
+    if (selectedKeys.size === 0) return;
+    const cfg = readFormConfig();
+    const planned = Math.min(selectedKeys.size, cfg.batchRemoveLimit);
+    const bar = $('delete-confirm-bar');
+    const txt = $('delete-confirm-text');
+    if (!bar || !txt) {
+      executeDeleteSelected();
+      return;
+    }
+    txt.innerHTML = isEn
+      ? `About to unblock up to <strong>${planned}</strong> of <strong>${selectedKeys.size}</strong> selected account(s) (batch safety cap: ${cfg.batchRemoveLimit}). Keep hands off mouse while running.`
+      : `确认执行解除拉黑？已勾选 <strong>${selectedKeys.size} 人</strong>，受单批安全上限（<strong>${cfg.batchRemoveLimit} 人</strong>）保护，本批最多执行 <strong>${planned} 人</strong>（执行期间请勿移动鼠标）。`;
+    bar.classList.remove('hidden');
+  }
+
+  async function executeDeleteSelected() {
+    const bar = $('delete-confirm-bar');
+    if (bar) bar.classList.add('hidden');
     if (selectedKeys.size === 0) return;
     const cfg = readFormConfig();
     const chosen = reportItems.filter((it) => selectedKeys.has(it.rowKey));
@@ -1030,7 +1048,9 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
   });
   $('btn-close-inspect').addEventListener('click', () => $('inspect-card').classList.add('hidden'));
   $('btn-scan').addEventListener('click', startScan);
-  $('btn-delete-selected').addEventListener('click', startDeleteSelected);
+  $('btn-delete-selected').addEventListener('click', promptDeleteSelected);
+  if ($('btn-confirm-delete-go')) $('btn-confirm-delete-go').addEventListener('click', executeDeleteSelected);
+  if ($('btn-confirm-delete-cancel')) $('btn-confirm-delete-cancel').addEventListener('click', () => $('delete-confirm-bar').classList.add('hidden'));
   $('btn-stop').addEventListener('click', stopRun);
   $('btn-export-csv').addEventListener('click', exportCsvReport);
   $('btn-export-html').addEventListener('click', exportHtmlReport);

@@ -25,6 +25,12 @@
       </div>
     </header>
 
+    <section class="quickstart-strip" aria-label="三步快速引导">
+      <div class="qs-step"><span class="qs-num">1</span><span><strong>首选打开 Mac 版小红书</strong>并登录（次选 iPhone 镜像；Android 暂为占位）</span></div>
+      <div class="qs-step"><span class="qs-num">2</span><span>点击<strong>「预检查模式（只读）」</strong>无损提取已注销核对清单与截图</span></div>
+      <div class="qs-step"><span class="qs-num">3</span><span>核对无误后勾选账号，按<strong>单批 5 人安全上限</strong>解除拉黑</span></div>
+    </section>
+
     <section class="grid-top">
       <div class="card">
         <div class="card-head">
@@ -36,9 +42,9 @@
           <label class="field">
             <span id="t-label-driver">控制引擎</span>
             <select id="select-driver">
-              <option value="mac_app">Mac 版小红书 App（最推荐 · 原生无障碍精准识别，无视窗口缩放）</option>
-              <option value="iphone_mirror">macOS + iPhone 镜像（推荐 iPhone 用户 · SCK 内存截屏）</option>
-              <option value="adb">Android 手机 / 模拟器（ADB USB 调试）</option>
+              <option value="mac_app">Mac 版小红书 App（首选推荐 · 原生无障碍精准识别，无视窗口缩放）</option>
+              <option value="iphone_mirror">macOS + iPhone 镜像（次选 · SCK 内存截屏操作 iPhone）</option>
+              <option value="adb">Android 手机 / 模拟器（实验性占位，优先推荐 Mac 版）</option>
             </select>
           </label>
         </div>
@@ -55,7 +61,7 @@
           </label>
         </div>
         <div class="hint-box" id="t-prep-hint">
-          请先在 Mac 打开系统自带的「iPhone 镜像」并进入小红书 <strong>我 → 设置 → 隐私设置 → 黑名单</strong>，保持窗口可见且授予「屏幕录制」与「辅助功能」权限。
+          请先在 Mac 打开 <strong>Mac 版小红书 App</strong> 并登录（进入 <strong>设置 → 隐私设置 → 黑名单</strong>，也支持自动寻路）。原生无障碍树精准识别，<strong>完全无视窗口缩放与分辨率变化</strong>。
         </div>
       </div>
 
@@ -113,6 +119,14 @@
           <button class="btn btn-ghost" id="btn-export-html" type="button">导出 HTML 留痕报告</button>
           <button class="btn btn-ghost" id="btn-export-json" type="button">导出 JSON</button>
           <button class="btn btn-ghost" id="btn-clear-cache" type="button">清空活跃缓存</button>
+        </div>
+
+        <div class="confirm-bar hidden" id="delete-confirm-bar">
+          <div class="confirm-bar-text" id="delete-confirm-text"></div>
+          <div class="confirm-bar-actions">
+            <button class="btn btn-danger btn-sm" id="btn-confirm-delete-go" type="button">确认执行解除拉黑</button>
+            <button class="btn btn-ghost btn-sm" id="btn-confirm-delete-cancel" type="button">取消</button>
+          </div>
         </div>
       </div>
     </section>
@@ -186,7 +200,7 @@
             <span class="muted" id="live-time-label">--:--:--</span>
           </div>
           <div class="live-monitor-body" id="live-monitor-body">
-            <div class="live-placeholder" id="t-live-placeholder">点击「探测当前屏」或「1. 扫描生成报告」后，这里将实时呈现手机画面与红十字点击标注。</div>
+            <div class="live-placeholder" id="t-live-placeholder">点击「探测当前屏」或「1. 预检查模式」后，这里将实时呈现画面与红十字点击标注。</div>
             <img id="live-monitor-img" class="hidden" alt="Live screen">
           </div>
           <div class="live-caption" id="live-caption">尚未采集画面</div>

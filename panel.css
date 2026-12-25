@@ -336,6 +336,56 @@ body {
 }
 .op-banner-link:hover { text-decoration: underline; }
 
+.quickstart-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 820px) {
+  .quickstart-strip { grid-template-columns: 1fr; }
+}
+.qs-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default, rgba(128,128,128,0.2));
+  background: var(--surface, rgba(128,128,128,0.05));
+  font-size: 12px;
+  line-height: 1.4;
+}
+.qs-num {
+  flex: 0 0 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: #e02442;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  background: rgba(220, 38, 38, 0.08);
+  font-size: 12.5px;
+}
+.confirm-bar-actions {
+  display: flex;
+  gap: 6px;
+}
+
 .audit-layout {
   display: grid;
   grid-template-columns: 204px minmax(0, 1fr);

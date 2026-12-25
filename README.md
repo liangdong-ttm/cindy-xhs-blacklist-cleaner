@@ -6,9 +6,9 @@
 
 | 引擎 | 适用设备 | 原理与核心优势 |
 |---|---|---|
-| **Mac 版小红书 App**（`mac_app` · 最推荐） | Apple Silicon Mac（App Store 版小红书） | **原生 macOS 无障碍树（`AXUIElement`）+ `ScreenCaptureKit` 留痕截屏**：0 错字精确读文本、实时获取控件绝对坐标**完全无视窗口缩放/拖动与分辨率变化**、直接读取「加入黑名单」`AXCheckBox` 开关真值（`1` → `0`），单次全量预检查仅数秒 |
-| **macOS + iPhone 镜像**（`iphone_mirror`） | iPhone + macOS 15+ | 常驻 Swift 守护进程 + `ScreenCaptureKit` GPU 内存直抓（~25ms）+ Apple Vision 中文 OCR（~101ms）+ 连续触控板滚动 + 开关红/灰 RGB 色值校验 |
-| **Android ADB**（`adb`） | Android 真机 / 安卓模拟器 | 零依赖 Node Worker 直调 `adb` 解析 `uiautomator` 节点树 |
+| **Mac 版小红书 App**（`mac_app` · 首选推荐） | Apple Silicon Mac（App Store 版小红书） | **原生 macOS 无障碍树（`AXUIElement`）+ `ScreenCaptureKit` 留痕截屏**：0 错字精确读文本、实时获取控件绝对坐标**完全无视窗口缩放/拖动与分辨率变化**、直接读取「加入黑名单」`AXCheckBox` 开关真值（`1` → `0`），单次全量预检查仅数秒 |
+| **macOS + iPhone 镜像**（`iphone_mirror` · 次选） | iPhone + macOS 15+ | 常驻 Swift 守护进程 + `ScreenCaptureKit` GPU 内存直抓（~25ms）+ Apple Vision 中文 OCR（~101ms）+ 连续触控板滚动 + 开关红/灰 RGB 色值校验 |
+| **Android ADB**（`adb` · 实验性占位） | Android 真机 / 安卓模拟器 | 保留基础 ADB `uiautomator` 占位支持（尚未做多品牌真机完整验收，Mac 用户请优先使用 Mac 版或 iPhone 镜像） |
 
 ## 核心安全护栏与测试协作
 
