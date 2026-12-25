@@ -4,6 +4,7 @@ const processedReqs = new Map();
 
 const DEFAULT_SETTINGS = {
   driver: 'auto',
+  defaultMode: 'precheck',
   batchRemoveLimit: 5,
   maxInspect: 30,
   scanScope: 'fast_named',
@@ -140,11 +141,11 @@ cindy.onHostMessage(async function (msg) {
     }
 
     if (msg.tool === 'xhs_blacklist_run_batch') {
-      const mode = args.mode === 'clean' ? 'clean' : 'scan';
+      const mode = args.mode === 'clean' ? 'clean' : 'precheck';
       const scanScope = args.scanScope === 'full' || args.scanScope === 'fast_named'
         ? args.scanScope
         : (saved.scanScope === 'full' ? 'full' : 'fast_named');
-      const maxInspect = Math.max(1, Math.min(50, Number(args.maxInspect || saved.maxInspect || 30)));
+      const maxInspect = Math.max(1, Math.min(200, Number(args.maxInspect || saved.maxInspect || 30)));
       const batchRemoveLimit = Math.max(1, Math.min(50, Number(args.batchRemoveLimit || saved.batchRemoveLimit || 5)));
       const strictDualSignal = args.strictDualSignal !== undefined
         ? Boolean(args.strictDualSignal)
@@ -173,8 +174,10 @@ cindy.onHostMessage(async function (msg) {
 
       const job = result && result.job ? result.job : {};
       const st = job.stats || {};
+      const isPrecheck = mode !== 'clean';
       const operationSummary = {
         mode,
+        readOnlyPrecheck: isPrecheck,
         listedCount: st.listedTotal || 0,
         checkedCount: st.checked || 0,
         maxInspect,
@@ -184,6 +187,7 @@ cindy.onHostMessage(async function (msg) {
         errorsCount: st.errors || 0,
         stopReason: job.stopReason || null,
         progressText:
+          (isPrecheck ? '[预检查模式·只读零删除] ' : '[清理模式] ') +
           `本轮操作数量：扫描 ${st.listedTotal || 0} 行 · 核验详情 ${st.checked || 0}/${maxInspect} 人 · 确认已注销 ${st.deactivated || 0} 人 · 实际解除拉黑 ${st.unblocked || 0}/${batchRemoveLimit} 人 · 异常 ${st.errors || 0}` +
           (job.stopReason ? `（${job.stopReason}）` : ''),
       };

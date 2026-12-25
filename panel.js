@@ -180,10 +180,14 @@
 
   function updateDriverUi() {
     const driver = $('select-driver').value;
-    const isMirror = driver === 'iphone_mirror';
-    $('adb-fields').classList.toggle('hidden', isMirror);
+    const isAdb = driver === 'adb';
+    $('adb-fields').classList.toggle('hidden', !isAdb);
     const hint = $('t-prep-hint');
-    if (isMirror) {
+    if (driver === 'mac_app') {
+      hint.innerHTML = isEn
+        ? 'Open the <strong>Mac Xiaohongshu App</strong>, log in, and go to <strong>Settings → Privacy → Blacklist</strong>. Native macOS Accessibility reads exact nodes at any window size or resolution.'
+        : '请先在 Mac 打开 <strong>Mac 版小红书 App</strong> 并进入 <strong>设置 → 隐私设置 → 黑名单</strong>（也支持自动寻路）。通过系统原生无障碍树精准识别，<strong>完全无视窗口缩放与分辨率变化</strong>。';
+    } else if (driver === 'iphone_mirror') {
       hint.innerHTML = isEn
         ? 'Open macOS <strong>iPhone Mirroring</strong>, navigate to Xiaohongshu <strong>Me → Settings → Privacy → Blacklist</strong>, keep the window visible, and grant Screen Recording + Accessibility permissions.'
         : '请先在 Mac 打开系统自带的「iPhone 镜像」并进入小红书 <strong>我 → 设置 → 隐私设置 → 黑名单</strong>，保持窗口可见且授予「屏幕录制」与「辅助功能」权限。';
@@ -200,7 +204,7 @@
       if (!res.ok) return;
       const cfg = await res.json();
       if (!cfg || typeof cfg !== 'object') return;
-      if (cfg.driver === 'iphone_mirror' || cfg.driver === 'adb') {
+      if (cfg.driver === 'mac_app' || cfg.driver === 'iphone_mirror' || cfg.driver === 'adb') {
         $('select-driver').value = cfg.driver;
       }
       if (cfg.adbPath) $('input-adb-path').value = cfg.adbPath;
@@ -220,7 +224,7 @@
 
   function readFormConfig() {
     return {
-      driver: $('select-driver').value || 'iphone_mirror',
+      driver: $('select-driver').value || 'mac_app',
       adbPath: $('input-adb-path').value.trim(),
       serial: $('select-device').value,
       scanScope: $('select-scope').value,
@@ -401,6 +405,31 @@
         adbPath: cfg.adbPath,
         serial: cfg.serial,
       }, 60000);
+
+      if (cfg.driver === 'mac_app') {
+        const m = info.macApp || {};
+        if (m.unsupportedPlatform) {
+          setStatusPill('err', isEn ? 'macOS only' : '仅限 macOS');
+          $('device-meta').textContent = m.message || 'Mac 版小红书模式仅支持 macOS，请切换到 Android ADB 模式。';
+          return;
+        }
+        if (!m.found) {
+          setStatusPill('warn', isEn ? 'App not open' : '未打开小红书');
+          $('device-meta').textContent = isEn
+            ? 'Mac Xiaohongshu App window not found. Open RedNote/小红书 on Mac and keep it visible.'
+            : '未检测到打开的「Mac 版小红书」窗口。请先打开小红书 App（勿最小化）并进入设置 → 隐私设置 → 黑名单。';
+          return;
+        }
+        const axOk = m.accessibilityGranted !== false;
+        const srOk = m.screenRecordingGranted !== false;
+        const w = m.window || {};
+        const permStr = isEn
+          ? `AX:${axOk ? 'OK' : 'NO'} · ScreenRec:${srOk ? 'OK' : 'NO'}`
+          : `辅助功能(AX):${axOk ? '已授权' : '未授权'} · 屏幕录制:${srOk ? '已授权' : '未授权'}`;
+        setStatusPill(!axOk ? 'warn' : 'ok', !axOk ? (isEn ? 'AX Needed' : '缺少辅助功能') : (isEn ? 'Mac App Ready' : 'Mac 版已就绪'));
+        $('device-meta').textContent = `${w.title || '小红书'} (${Math.round(w.width || 0)}×${Math.round(w.height || 0)} · AX无障碍自适配) · ${permStr}`;
+        return;
+      }
 
       if (cfg.driver === 'iphone_mirror') {
         const m = info.mirror || {};
@@ -813,7 +842,7 @@
     try {
       const res = await rpc('blacklist/start', {
         ...cfg,
-        mode: 'scan',
+        mode: 'precheck',
         cachedActiveKeys: cfg.skipCachedActive ? cachedActiveKeys : [],
       }, 45000);
       renderJob(res.job);
@@ -912,6 +941,28 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function exportCsvReport() {
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const headers = ['序号', '黑名单昵称', '列表疑似已注销', '详情核验结论', '小红书号', '判定依据', '执行状态'];
+    const rows = reportItems.map((it, idx) => [
+      idx + 1,
+      it.displayName || it.rowKey || '',
+      it.listLooksDeactivated ? '是' : '否',
+      it.verdict || '',
+      it.signals?.redIdValue || it.signals?.redIdRawText || '',
+      it.reason || '',
+      it.actionTaken || '',
+    ]);
+    const csv = '\uFEFF' + [headers, ...rows].map((r) => r.map(esc).join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `xhs-blacklist-precheck-${Date.now()}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   function exportJsonReport() {
     const payload = {
       exportedAt: new Date().toISOString(),
@@ -981,6 +1032,7 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
   $('btn-scan').addEventListener('click', startScan);
   $('btn-delete-selected').addEventListener('click', startDeleteSelected);
   $('btn-stop').addEventListener('click', stopRun);
+  $('btn-export-csv').addEventListener('click', exportCsvReport);
   $('btn-export-html').addEventListener('click', exportHtmlReport);
   $('btn-export-json').addEventListener('click', exportJsonReport);
   $('btn-clear-cache').addEventListener('click', async () => {

@@ -1,0 +1,879 @@
+'use strict';
+
+const {
+  detectMacRisk,
+  parseMacBlacklistRows,
+  parseMacProfileDetail,
+  parseMacConfirmDialog,
+  parseMacChatPage,
+  parseMacChatSettings,
+  detectMacXiaohongshuPage,
+} = require('./mac-app.cjs');
+const { sortReportItems } = require('./runner.cjs');
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function randomBetween(min, max, rng) {
+  const lo = Math.min(min, max);
+  const hi = Math.max(min, max);
+  return Math.round(lo + (hi - lo) * rng());
+}
+
+function createMacAppRunner(macClient, opts = {}) {
+  const sleep = opts.sleep || defaultSleep;
+  const rng = opts.rng || Math.random;
+
+  let activeJob = null;
+
+  function pushLog(job, level, message) {
+    job.logs.push({ at: new Date().toISOString(), level, message });
+    if (job.logs.length > 300) job.logs.splice(0, job.logs.length - 300);
+  }
+
+  function pushAuditFrame(job, frame, targetProofArr) {
+    if (!job || !frame || !frame.imageDataUrl) return;
+    const entry = {
+      id: `mf_${++job._frameSeq}`,
+      at: new Date().toISOString(),
+      stage: frame.stage || 'blacklist_view',
+      label: frame.label || '',
+      rowKey: frame.rowKey || null,
+      displayName: frame.displayName || null,
+      tapRel: frame.tapRel || null,
+      imageDataUrl: frame.imageDataUrl,
+    };
+    job.liveFrame = entry;
+    job.auditFrames.push(entry);
+    if (job.auditFrames.length > 180) {
+      job.auditFrames.splice(0, job.auditFrames.length - 180);
+    }
+    if (Array.isArray(targetProofArr)) {
+      targetProofArr.push(entry);
+    }
+  }
+
+  function recordTiming(job, res) {
+    if (!job || !res) return;
+    const total = (Number(res.axMs) || 0) + (Number(res.captureMs) || 0);
+    if (total > 0) {
+      job._frameSamples++;
+      job._frameTotalMs += total;
+    }
+    if (res.backend) job._backend = res.backend;
+  }
+
+  async function grabShot(options = {}) {
+    try {
+      if (typeof macClient.cropLast === 'function') {
+        const res = await macClient.cropLast({
+          cropRel: options.cropRel,
+          markerRel: options.markerRel,
+          maxWidth: options.maxWidth || 360,
+          quality: options.quality || 0.65,
+        });
+        if (res?.ok && res.screenshotDataUrl) return res.screenshotDataUrl;
+      }
+    } catch {}
+    return null;
+  }
+
+  function buildSig(rows) {
+    return (rows || []).map((r) => r.rowKey).join('|');
+  }
+
+  function snapshotJob(job) {
+    if (!job) return { status: 'idle', jobId: null };
+    const elapsedSec = Math.max(1, Math.round((Date.now() - job._startedMs) / 1000));
+    const avgFrameMs = job._frameSamples > 0 ? Math.round(job._frameTotalMs / job._frameSamples) : 0;
+    const rowsPerMin = Math.round(((job.stats.listedTotal || 0) * 60) / elapsedSec);
+    return {
+      jobId: job.jobId,
+      driver: 'mac_app',
+      mode: job.mode,
+      readOnlyPrecheck: job.mode === 'precheck' || job.mode === 'scan',
+      status: job.status,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+      stopReason: job.stopReason,
+      error: job.error,
+      currentTarget: job.currentTarget,
+      stats: { ...job.stats },
+      limits: { ...job.limits },
+      metrics: {
+        backend: job._backend || 'ax+sck',
+        avgFrameMs,
+        rowsPerMin,
+        elapsedSec,
+      },
+      liveFrame: job.liveFrame || null,
+      auditFrames: job.auditFrames.slice(-120),
+      items: sortReportItems(job.items),
+      newActiveKeys: [...job.newActiveKeys],
+      logs: job.logs.slice(-120),
+    };
+  }
+
+  async function inspectScreen(params = {}) {
+    const res = await macClient.inspect({
+      includeShot: params.includeScreenshot !== false,
+      maxWidth: 420,
+      quality: 0.7,
+    });
+    if (!res.ok) {
+      const err = new Error(res.message || res.error || 'Mac 版小红书探测失败');
+      err.code = res.error || 'MAC_APP_INSPECT_FAILED';
+      throw err;
+    }
+    const nodes = res.nodes || [];
+    const route = detectMacXiaohongshuPage(nodes, params);
+    const listInfo = parseMacBlacklistRows(nodes, params);
+    const profile = parseMacProfileDetail(nodes, params);
+    const chatPage = parseMacChatPage(nodes);
+    const chatSettings = parseMacChatSettings(nodes);
+
+    return {
+      driver: 'mac_app',
+      backend: res.backend || 'ax+sck',
+      axMs: res.axMs,
+      captureMs: res.captureMs,
+      window: res.window,
+      detectedPage: route.page,
+      risk: detectMacRisk(nodes),
+      blacklist: {
+        isBlacklistPage: listInfo.isBlacklistPage,
+        hasBlacklistHeader: listInfo.hasBlacklistHeader,
+        isEmptyList: listInfo.isEmptyList,
+        rowCount: listInfo.rows.length,
+        rows: listInfo.rows,
+      },
+      profile,
+      chatPage,
+      chatSettings,
+      screenshotDataUrl: res.screenshotDataUrl || null,
+      axNodeCount: nodes.length,
+    };
+  }
+
+  async function clickBack(backButton) {
+    if (backButton?.absTap) {
+      await macClient.clickAbs(backButton.absTap.x, backButton.absTap.y);
+      return;
+    }
+    await macClient.clickRel(0.04, 0.08);
+  }
+
+  async function waitForAxCondition(predicateFn, params, job, timeoutMs = 2600, needShotOnReady = false) {
+    const started = Date.now();
+    let lastRes = null;
+    let lastMatch = null;
+    while (Date.now() - started < timeoutMs) {
+      if (job && job.stopRequested) return { stopped: true };
+      const res = await macClient.inspect({ includeShot: false });
+      if (!res.ok) throw new Error(res.message || res.error || '读取 Mac 小红书界面失败');
+      recordTiming(job, res);
+      lastRes = res;
+      const risk = detectMacRisk(res.nodes || []);
+      if (risk.triggered) return { stopped: false, risk, res };
+      const match = predicateFn(res.nodes || []);
+      lastMatch = match;
+      if (match && match.ready) {
+        if (needShotOnReady) {
+          const withShot = await macClient.inspect({ includeShot: true, maxWidth: 420, quality: 0.68 });
+          recordTiming(job, withShot);
+          return { stopped: false, res: withShot, match: predicateFn(withShot.nodes || []) || match };
+        }
+        return { stopped: false, res, match };
+      }
+      await sleep(160);
+    }
+    return { stopped: false, res: lastRes, match: lastMatch, timedOut: true };
+  }
+
+  /**
+   * Self-healing navigation back to「黑名单」using exact AX element rects (resolution-independent!).
+   */
+  async function navigateToBlacklist(params, job, maxSteps = 10) {
+    const captureScreenshots = params.captureScreenshots !== false;
+    for (let step = 0; step < maxSteps; step++) {
+      if (job && job.stopRequested) return { ok: false, stopped: true };
+      const res = await macClient.inspect({ includeShot: captureScreenshots, maxWidth: 380, quality: 0.62 });
+      if (!res.ok) throw new Error(res.message || res.error || '读取 Mac 小红书界面失败');
+      recordTiming(job, res);
+      const route = detectMacXiaohongshuPage(res.nodes || [], params);
+      if (route.page === 'risk_control') return { ok: false, risk: route.risk };
+      if (route.page === 'blacklist_list') {
+        if (step > 0) pushLog(job, 'info', `[Mac 寻路容错] 已自动回到「黑名单」列表页（共 ${step} 步）`);
+        return { ok: true, listInfo: route.listInfo, res };
+      }
+
+      if (route.action === 'click' && route.absTap) {
+        pushLog(job, 'info', `[Mac 寻路容错] 当前在 ${route.page} → ${route.label}`);
+        if (captureScreenshots && job) {
+          const shot = await grabShot({ markerRel: [route.relTap.x, route.relTap.y], maxWidth: 340 });
+          pushAuditFrame(job, { stage: 'nav_recover', label: `自动寻路：${route.label}`, tapRel: route.relTap, imageDataUrl: shot });
+        }
+        await macClient.clickAbs(route.absTap.x, route.absTap.y);
+        await sleep(550);
+        continue;
+      }
+
+      if (route.action === 'click_rel' && route.relTap) {
+        pushLog(job, 'info', `[Mac 寻路容错] 当前在 ${route.page} → ${route.label}`);
+        await macClient.clickRel(route.relTap.x, route.relTap.y);
+        await sleep(550);
+        continue;
+      }
+
+      if (route.action === 'scroll_down') {
+        pushLog(job, 'info', `[Mac 寻路容错] ${route.label}`);
+        await macClient.scroll(-32, 10);
+        await sleep(450);
+        continue;
+      }
+
+      await clickBack(route.backButton);
+      await sleep(520);
+    }
+
+    const finalRes = await macClient.inspect({ includeShot: false });
+    const listInfo = parseMacBlacklistRows(finalRes.nodes || [], params);
+    if (listInfo.isBlacklistPage) return { ok: true, listInfo, res: finalRes };
+    return { ok: false, reason: 'FAILED_TO_RETURN_TO_BLACKLIST' };
+  }
+
+  async function unblockViaDirectButton(profile, params, job, targetRow, proofShots) {
+    if (!profile?.directUnblockButton?.absTap) return { ok: false, reason: 'DIRECT_UNBLOCK_NOT_FOUND' };
+    const captureScreenshots = params.captureScreenshots !== false;
+    const btn = profile.directUnblockButton;
+
+    if (captureScreenshots) {
+      const img = await grabShot({ markerRel: [btn.relTap.x, btn.relTap.y], maxWidth: 360 });
+      pushAuditFrame(job, {
+        stage: 'unblock_before',
+        label: `点击主页「${btn.label}」(${targetRow.displayName})`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        tapRel: btn.relTap,
+        imageDataUrl: img,
+      }, proofShots);
+    }
+
+    pushLog(job, 'info', `点击主页「${btn.label}」按钮 (${targetRow.displayName})`);
+    await macClient.clickAbs(btn.absTap.x, btn.absTap.y);
+    await sleep(500);
+
+    let postRes = await macClient.inspect({ includeShot: captureScreenshots, maxWidth: 360 });
+    recordTiming(job, postRes);
+    const dlg = parseMacConfirmDialog(postRes.nodes || []);
+    if (dlg.isDialog && dlg.confirmButton?.absTap) {
+      if (captureScreenshots) {
+        const dlgImg = await grabShot({ markerRel: [dlg.confirmButton.relTap.x, dlg.confirmButton.relTap.y], maxWidth: 360 });
+        pushAuditFrame(job, {
+          stage: 'tap_confirm_dialog',
+          label: `二次弹窗点击「${dlg.confirmButton.label}」(${targetRow.displayName})`,
+          rowKey: targetRow.rowKey,
+          displayName: targetRow.displayName,
+          tapRel: dlg.confirmButton.relTap,
+          imageDataUrl: dlgImg,
+        }, proofShots);
+      }
+      await macClient.clickAbs(dlg.confirmButton.absTap.x, dlg.confirmButton.absTap.y);
+      await sleep(600);
+      postRes = await macClient.inspect({ includeShot: captureScreenshots, maxWidth: 360 });
+      recordTiming(job, postRes);
+    }
+
+    const postProf = parseMacProfileDetail(postRes.nodes || [], params);
+    const toast = (postRes.nodes || []).some((n) => /已解除拉黑|已移出黑名单|已取消拉黑/.test(String(n.desc || n.title || n.text || '')));
+    const verifiedOff = Boolean(toast || (postProf.pageType === 'profile_detail' && !postProf.directUnblockButton && !postProf.isStillBlocked));
+
+    if (captureScreenshots && postRes?.screenshotDataUrl) {
+      pushAuditFrame(job, {
+        stage: 'unblock_after',
+        label: `已解除拉黑留痕 (${verifiedOff ? '已核验解除' : '待复核'}) · ${targetRow.displayName}`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        imageDataUrl: postRes.screenshotDataUrl,
+      }, proofShots);
+    }
+
+    const backRes = await navigateToBlacklist(params, job, 8);
+    if (!backRes.ok) return backRes;
+    return { ok: true, method: 'mac_app_direct_button', verifiedOff };
+  }
+
+  async function unblockViaImSwitch(profile, params, job, targetRow, proofShots) {
+    if (!profile?.messageButton?.absTap) {
+      return { ok: false, reason: 'MESSAGE_BUTTON_NOT_FOUND', message: '详情页未识别到「私信 / 发私信」按钮' };
+    }
+    const captureScreenshots = params.captureScreenshots !== false;
+    const msgBtn = profile.messageButton;
+
+    if (captureScreenshots) {
+      const img = await grabShot({ markerRel: [msgBtn.relTap.x, msgBtn.relTap.y], maxWidth: 360 });
+      pushAuditFrame(job, {
+        stage: 'tap_message',
+        label: `点击「${msgBtn.label}」(${targetRow.displayName})`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        tapRel: msgBtn.relTap,
+        imageDataUrl: img,
+      }, proofShots);
+    }
+
+    pushLog(job, 'info', `点击详情页「${msgBtn.label}」进入私信页`);
+    await macClient.clickAbs(msgBtn.absTap.x, msgBtn.absTap.y);
+    await sleep(450);
+
+    const chatWait = await waitForAxCondition(
+      (nodes) => {
+        const c = parseMacChatPage(nodes);
+        return { ready: c.isChatPage, ...c };
+      },
+      params,
+      job,
+      3000,
+      captureScreenshots
+    );
+    if (chatWait.stopped) return { ok: false, stopped: true };
+    if (chatWait.risk) return { ok: false, risk: chatWait.risk };
+    if (!chatWait.match?.ready || !chatWait.match?.moreButton?.absTap) {
+      return { ok: false, reason: 'CHAT_PAGE_OR_MORE_NOT_FOUND', message: '未能进入私信聊天页或未找到右上角「...」按钮' };
+    }
+
+    const moreBtn = chatWait.match.moreButton;
+    if (captureScreenshots) {
+      const img = await grabShot({ markerRel: [moreBtn.relTap.x, moreBtn.relTap.y], maxWidth: 360 });
+      pushAuditFrame(job, {
+        stage: 'tap_chat_more',
+        label: `私信页点击右上角「...」(${targetRow.displayName})`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        tapRel: moreBtn.relTap,
+        imageDataUrl: img,
+      }, proofShots);
+    }
+
+    pushLog(job, 'info', '点击私信页右上角「...」进入聊天设置');
+    await macClient.clickAbs(moreBtn.absTap.x, moreBtn.absTap.y);
+    await sleep(450);
+
+    const setWait = await waitForAxCondition(
+      (nodes) => {
+        const s = parseMacChatSettings(nodes);
+        return { ready: s.isChatSettingsPage, ...s };
+      },
+      params,
+      job,
+      3000,
+      captureScreenshots
+    );
+    if (setWait.stopped) return { ok: false, stopped: true };
+    if (setWait.risk) return { ok: false, risk: setWait.risk };
+    if (!setWait.match?.ready || !setWait.match?.switchButton) {
+      return { ok: false, reason: 'CHAT_SETTINGS_NOT_OPENED', message: '未能进入聊天设置页或未找到「加入黑名单」开关' };
+    }
+
+    const sw = setWait.match.switchButton;
+    if (captureScreenshots) {
+      const img = await grabShot({ markerRel: [sw.relTap.x, sw.relTap.y], maxWidth: 360 });
+      pushAuditFrame(job, {
+        stage: 'unblock_before',
+        label: `关闭「加入黑名单」开关前 (AX=${setWait.match.switchChecked ? '开' : '关'}) · ${targetRow.displayName}`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        tapRel: sw.relTap,
+        imageDataUrl: img,
+      }, proofShots);
+    }
+
+    if (setWait.match.switchChecked === false) {
+      pushLog(job, 'info', '检测到「加入黑名单」AXCheckBox 已为关闭状态 (val=0)，直接返回');
+      const backRes = await navigateToBlacklist(params, job, 8);
+      if (!backRes.ok) return backRes;
+      return { ok: true, method: 'mac_app_im_switch_already_off', verifiedOff: true };
+    }
+
+    pushLog(job, 'info', '关闭「加入黑名单」开关（AXCheckBox val: 1 → 0）');
+    if (sw.absTap) await macClient.clickAbs(sw.absTap.x, sw.absTap.y);
+    else await macClient.clickRel(sw.relTap.x, sw.relTap.y);
+    await sleep(550);
+
+    const postRes = await macClient.inspect({ includeShot: captureScreenshots, maxWidth: 360 });
+    recordTiming(job, postRes);
+    const postSettings = parseMacChatSettings(postRes.nodes || []);
+    const verifiedOff = Boolean(postSettings.unblockedToastVisible || postSettings.switchChecked === false);
+
+    if (captureScreenshots && postRes?.screenshotDataUrl) {
+      pushAuditFrame(job, {
+        stage: 'unblock_after',
+        label: `已解除拉黑留痕 (${verifiedOff ? 'AX已核验关闭' : '待复核'}) · ${targetRow.displayName}`,
+        rowKey: targetRow.rowKey,
+        displayName: targetRow.displayName,
+        imageDataUrl: postRes.screenshotDataUrl,
+      }, proofShots);
+    }
+
+    const backRes = await navigateToBlacklist(params, job, 8);
+    if (!backRes.ok) return backRes;
+    return { ok: true, method: 'mac_app_im_switch', verifiedOff };
+  }
+
+  async function runJobLoop(job, params) {
+    const rawMode = String(params.mode || 'precheck');
+    const mode = rawMode === 'clean' || rawMode === 'delete_selected' ? rawMode : 'precheck';
+    const isReadOnlyPrecheck = mode === 'precheck';
+    const scanScope = params.scanScope === 'full' ? 'full' : 'fast_named';
+    const captureScreenshots = params.captureScreenshots !== false;
+    const maxInspect = Math.max(1, Math.min(1500, Number(params.maxInspect || 30)));
+    const batchRemoveLimit = Math.max(1, Math.min(50, Number(params.batchRemoveLimit || 5)));
+    const maxScrolls = Math.max(1, Math.min(400, Number(params.maxScrolls || 220)));
+    const minDelayMs = Math.max(400, Number(params.minDelayMs || 1500));
+    const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs || 3000));
+    const skipCachedActive = params.skipCachedActive !== false;
+
+    const selectedKeys = new Set(Array.isArray(params.selectedRowKeys) ? params.selectedRowKeys : []);
+    const selectedNames = new Set(Array.isArray(params.selectedDisplayNames) ? params.selectedDisplayNames : []);
+    const seenActiveKeys = new Set(Array.isArray(params.cachedActiveKeys) ? params.cachedActiveKeys : []);
+    const visitedInRun = new Set();
+
+    let scrollCount = 0;
+    let consecutiveNoProgress = 0;
+    const seenPageSigs = new Set();
+    let lastLoggedPageSig = '';
+    let orderCounter = 0;
+
+    pushLog(
+      job,
+      'info',
+      isReadOnlyPrecheck
+        ? `[Mac 版小红书 · 预检查模式（只读零删除）] 开始提取黑名单数据与已注销核对清单（范围：${scanScope === 'fast_named' ? '极速精准' : '全量核验'}，上限 ${maxInspect} 人）`
+        : mode === 'delete_selected'
+        ? `[Mac 版小红书 · 清理模式] 开始解除勾选的 ${selectedKeys.size} 个已注销账号拉黑（本批上限 ${batchRemoveLimit} 人）`
+        : `[Mac 版小红书 · 边查边清] 开始核验并清理已注销账号（本批上限 ${batchRemoveLimit} 人）`
+    );
+
+    try {
+      await macClient.focus();
+      await sleep(160);
+
+      while (!job.stopRequested) {
+        if (job.stats.checked >= maxInspect) {
+          job.status = 'completed';
+          job.stopReason = 'MAX_INSPECT_REACHED';
+          pushLog(job, 'info', `已达本轮核验上限（${maxInspect} 人），暂停并保留核对清单`);
+          break;
+        }
+        if (!isReadOnlyPrecheck && job.stats.unblocked >= batchRemoveLimit) {
+          job.status = 'completed';
+          job.stopReason = 'BATCH_REMOVE_LIMIT_REACHED';
+          pushLog(job, 'info', `已达单批安全移除上限（${batchRemoveLimit} 人），自动暂停防误操作与风控`);
+          break;
+        }
+        if (mode === 'delete_selected' && selectedKeys.size > 0 && job.stats.unblocked >= selectedKeys.size) {
+          job.status = 'completed';
+          job.stopReason = 'ALL_SELECTED_DELETED';
+          pushLog(job, 'success', `勾选的 ${job.stats.unblocked} 个已注销账号已全部解除拉黑`);
+          break;
+        }
+
+        const snap = await macClient.inspect({ includeShot: captureScreenshots, maxWidth: 400, quality: 0.62 });
+        if (!snap.ok) throw new Error(snap.message || snap.error || '读取 Mac 版小红书窗口失败');
+        recordTiming(job, snap);
+
+        const risk = detectMacRisk(snap.nodes || []);
+        if (risk.triggered) {
+          job.status = 'stopped';
+          job.stopReason = 'RISK_CONTROL_DETECTED';
+          pushLog(job, 'error', `检测到风控提示「${risk.matchedText}」，已立即停机`);
+          break;
+        }
+
+        const listInfo = parseMacBlacklistRows(snap.nodes || [], params);
+        if (!listInfo.isBlacklistPage) {
+          pushLog(job, 'warn', 'Mac 版小红书当前不在「黑名单」列表页，启动自动寻路容错...');
+          const navRes = await navigateToBlacklist(params, job, 10);
+          if (navRes.stopped) { job.status = 'stopped'; job.stopReason = 'USER_STOPPED'; break; }
+          if (navRes.risk) { job.status = 'stopped'; job.stopReason = 'RISK_CONTROL_DETECTED'; break; }
+          if (!navRes.ok) {
+            job.status = 'stopped';
+            job.stopReason = 'NOT_ON_BLACKLIST_PAGE';
+            pushLog(job, 'error', '未能自动进入「黑名单」列表页，请先在 Mac 版小红书打开 设置 → 隐私设置 → 黑名单');
+            break;
+          }
+          continue;
+        }
+
+        if (listInfo.isEmptyList || listInfo.rows.length === 0) {
+          job.status = 'completed';
+          job.stopReason = 'EMPTY_OR_END_OF_LIST';
+          pushLog(job, 'info', '黑名单为空或已扫描到底部');
+          break;
+        }
+
+        const curPageSig = buildSig(listInfo.rows);
+        if (captureScreenshots && curPageSig !== lastLoggedPageSig) {
+          lastLoggedPageSig = curPageSig;
+          const pageShot = await grabShot({ maxWidth: 340, quality: 0.6 });
+          pushAuditFrame(job, {
+            stage: 'blacklist_view',
+            label: `黑名单第 ${scrollCount + 1} 屏（AX 精确识别 ${listInfo.rows.length} 行）`,
+            imageDataUrl: pageShot,
+          });
+        }
+
+        let nextRow = null;
+        for (const row of listInfo.rows) {
+          if (visitedInRun.has(row.rowKey)) continue;
+
+          if (mode === 'delete_selected') {
+            const matched =
+              selectedKeys.has(row.rowKey) ||
+              (row.listLooksDeactivated && selectedNames.has(row.displayName));
+            if (!matched) {
+              visitedInRun.add(row.rowKey);
+              continue;
+            }
+            nextRow = row;
+            break;
+          }
+
+          if (scanScope === 'fast_named' && !row.listLooksDeactivated) {
+            visitedInRun.add(row.rowKey);
+            job.stats.listedTotal++;
+            job.stats.active++;
+            job.items.push({
+              orderIndex: orderCounter++,
+              rowKey: row.rowKey,
+              displayName: row.displayName,
+              listLooksDeactivated: false,
+              verdict: 'ACTIVE',
+              reason: 'list_name_normal_fast_mode',
+              signals: {},
+              actionTaken: 'kept',
+            });
+            continue;
+          }
+
+          if (skipCachedActive && seenActiveKeys.has(row.rowKey)) {
+            visitedInRun.add(row.rowKey);
+            job.stats.skippedCached++;
+            continue;
+          }
+          nextRow = row;
+          break;
+        }
+
+        if (!nextRow) {
+          const sig = curPageSig;
+          if (sig && seenPageSigs.has(sig)) consecutiveNoProgress++;
+          else consecutiveNoProgress = 0;
+          if (sig) seenPageSigs.add(sig);
+
+          if (consecutiveNoProgress >= 2 || scrollCount >= maxScrolls) {
+            job.status = 'completed';
+            job.stopReason = scrollCount >= maxScrolls ? 'MAX_SCROLLS_REACHED' : 'END_OF_LIST';
+            pushLog(job, 'info', `已扫描至黑名单底部（共提取 ${job.stats.listedTotal} 条，确认已注销 ${job.stats.deactivated} 人）`);
+            break;
+          }
+
+          await macClient.scroll(-38, 12);
+          scrollCount++;
+          job.stats.scrolls = scrollCount;
+          await sleep(420);
+          continue;
+        }
+
+        visitedInRun.add(nextRow.rowKey);
+        job.stats.listedTotal++;
+        job.currentTarget = { rowKey: nextRow.rowKey, displayName: nextRow.displayName };
+
+        const proofShots = [];
+        let listRowShot = null;
+        if (captureScreenshots) {
+          listRowShot = await grabShot({ cropRel: nextRow.cropRel, maxWidth: 380, quality: 0.68 });
+          const tapFullShot = await grabShot({
+            markerRel: [nextRow.relTap.x, nextRow.relTap.y],
+            maxWidth: 360,
+            quality: 0.65,
+          });
+          pushAuditFrame(job, {
+            stage: 'tap_row',
+            label: `点击黑名单行「${nextRow.displayName}」核验详情`,
+            rowKey: nextRow.rowKey,
+            displayName: nextRow.displayName,
+            tapRel: nextRow.relTap,
+            imageDataUrl: tapFullShot,
+          }, proofShots);
+        }
+
+        await macClient.clickAbs(nextRow.absTap.x, nextRow.absTap.y);
+        await sleep(360);
+
+        let loaded = await waitForAxCondition(
+          (nodes) => {
+            const prof = parseMacProfileDetail(nodes, params);
+            return { ready: prof.pageType === 'profile_detail', profile: prof };
+          },
+          params,
+          job,
+          1600,
+          captureScreenshots
+        );
+
+        if (!loaded.stopped && !loaded.risk && loaded.match?.profile?.verdict === 'STILL_ON_LIST') {
+          await macClient.clickAbs(nextRow.absTap.x + 30, nextRow.absTap.y);
+          await sleep(400);
+          loaded = await waitForAxCondition(
+            (nodes) => {
+              const prof = parseMacProfileDetail(nodes, params);
+              return { ready: prof.pageType === 'profile_detail', profile: prof };
+            },
+            params,
+            job,
+            2400,
+            captureScreenshots
+          );
+        }
+
+        if (loaded.stopped) { job.status = 'stopped'; job.stopReason = 'USER_STOPPED'; break; }
+        if (loaded.risk) {
+          job.status = 'stopped';
+          job.stopReason = 'RISK_CONTROL_DETECTED';
+          pushLog(job, 'error', `详情页触发风控「${loaded.risk.matchedText}」，已停机`);
+          break;
+        }
+
+        const profile = loaded.match?.profile;
+        if (!profile || profile.pageType !== 'profile_detail') {
+          job.stats.errors++;
+          job.items.push({
+            orderIndex: orderCounter++,
+            rowKey: nextRow.rowKey,
+            displayName: nextRow.displayName,
+            verdict: 'LOAD_TIMEOUT',
+            reason: 'LOAD_TIMEOUT',
+            listScreenshot: listRowShot,
+            proofShots,
+            actionTaken: 'skipped',
+          });
+          await navigateToBlacklist(params, job, 6);
+          continue;
+        }
+
+        job.stats.checked++;
+
+        let profileShot = null;
+        if (captureScreenshots) {
+          profileShot = await grabShot({ cropRel: profile.headerCropRel, maxWidth: 420, quality: 0.68 });
+          const fullProfShot = await grabShot({ maxWidth: 360, quality: 0.65 });
+          const verdictLabel =
+            profile.verdict === 'CONFIRMED_DEACTIVATED'
+              ? '确认已注销（双信号）'
+              : profile.verdict === 'SUSPECTED_REVIEW'
+              ? '单信号待核对'
+              : '活跃账号';
+          pushAuditFrame(job, {
+            stage: 'profile_verified',
+            label: `详情核验：${nextRow.displayName} → ${verdictLabel}`,
+            rowKey: nextRow.rowKey,
+            displayName: nextRow.displayName,
+            imageDataUrl: fullProfShot,
+          }, proofShots);
+        }
+
+        if (profile.verdict === 'CONFIRMED_DEACTIVATED') {
+          job.stats.deactivated++;
+          const record = {
+            orderIndex: orderCounter++,
+            rowKey: nextRow.rowKey,
+            displayName: nextRow.displayName,
+            listLooksDeactivated: nextRow.listLooksDeactivated,
+            verdict: 'CONFIRMED_DEACTIVATED',
+            reason: profile.reason,
+            signals: profile.signals,
+            listScreenshot: listRowShot,
+            profileScreenshot: profileShot,
+            proofShots,
+            actionTaken: 'pending_review',
+          };
+
+          // HARD READ-ONLY LOCK: precheck mode NEVER unblocks anyone!
+          if (!isReadOnlyPrecheck && (mode === 'clean' || mode === 'delete_selected')) {
+            const res = profile.directUnblockButton
+              ? await unblockViaDirectButton(profile, params, job, nextRow, proofShots)
+              : await unblockViaImSwitch(profile, params, job, nextRow, proofShots);
+            if (!res.ok) {
+              if (res.risk) { job.status = 'stopped'; job.stopReason = 'RISK_CONTROL_DETECTED'; break; }
+              record.actionTaken = 'unblock_failed';
+              record.error = res.message || res.reason;
+              job.stats.errors++;
+              job.items.push(record);
+              pushLog(job, 'warn', `解除拉黑失败「${nextRow.displayName}」：${record.error}`);
+              await navigateToBlacklist(params, job, 6);
+              continue;
+            }
+            record.actionTaken = 'unblocked';
+            record.unblockMethod = res.method;
+            record.verifiedOff = res.verifiedOff;
+            job.stats.unblocked++;
+            job.items.push(record);
+            pushLog(job, 'success', `已解除拉黑并留痕「${nextRow.displayName}」（已保存 ${proofShots.length} 张全过程截图）`);
+            await sleep(randomBetween(minDelayMs, maxDelayMs, rng));
+          } else {
+            job.items.push(record);
+            pushLog(job, 'success', `[预检查·只读] 确认已注销（双信号）：「${nextRow.displayName}」(${profile.signals.redIdRawText || '小红书号：(null)'}) — 未删除，已列入核对清单`);
+            await clickBack(profile.backButton);
+            await sleep(380);
+          }
+          continue;
+        }
+
+        if (profile.verdict === 'SUSPECTED_REVIEW') {
+          job.stats.suspected++;
+          job.items.push({
+            orderIndex: orderCounter++,
+            rowKey: nextRow.rowKey,
+            displayName: nextRow.displayName,
+            listLooksDeactivated: nextRow.listLooksDeactivated,
+            verdict: 'SUSPECTED_REVIEW',
+            reason: profile.reason,
+            signals: profile.signals,
+            listScreenshot: listRowShot,
+            profileScreenshot: profileShot,
+            proofShots,
+            actionTaken: 'needs_review',
+          });
+          pushLog(job, 'warn', `[预检查] 单信号待人工核对（未删）：「${nextRow.displayName}」(${profile.reason})`);
+          await clickBack(profile.backButton);
+          await sleep(360);
+          continue;
+        }
+
+        job.stats.active++;
+        seenActiveKeys.add(nextRow.rowKey);
+        job.newActiveKeys.push(nextRow.rowKey);
+        job.items.push({
+          orderIndex: orderCounter++,
+          rowKey: nextRow.rowKey,
+          displayName: nextRow.displayName,
+          listLooksDeactivated: nextRow.listLooksDeactivated,
+          verdict: 'ACTIVE',
+          reason: profile.reason,
+          signals: profile.signals,
+          listScreenshot: listRowShot,
+          profileScreenshot: profileShot,
+          proofShots,
+          actionTaken: 'kept',
+        });
+        await clickBack(profile.backButton);
+        await sleep(320);
+      }
+
+      if (job.stopRequested && job.status === 'running') {
+        job.status = 'stopped';
+        job.stopReason = 'USER_STOPPED';
+        pushLog(job, 'info', '任务已被用户手动停止');
+      }
+    } catch (err) {
+      job.status = 'failed';
+      job.stopReason = err.code || 'ERROR';
+      job.error = err.message || String(err);
+      pushLog(job, 'error', `执行异常：${job.error}`);
+    } finally {
+      job.currentTarget = null;
+      job.finishedAt = new Date().toISOString();
+    }
+  }
+
+  function createJobObject(params) {
+    const rawMode = String(params.mode || 'precheck');
+    const normalizedMode = rawMode === 'clean' || rawMode === 'delete_selected' ? rawMode : 'precheck';
+    return {
+      jobId: `mac_${Date.now().toString(36)}`,
+      mode: normalizedMode,
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      _startedMs: Date.now(),
+      _frameSeq: 0,
+      _frameSamples: 0,
+      _frameTotalMs: 0,
+      _backend: 'ax+sck',
+      finishedAt: null,
+      stopRequested: false,
+      stopReason: null,
+      error: null,
+      currentTarget: null,
+      limits: {
+        maxInspect: Math.max(1, Math.min(1500, Number(params.maxInspect || 30))),
+        batchRemoveLimit: Math.max(1, Math.min(50, Number(params.batchRemoveLimit || 5))),
+      },
+      stats: {
+        listedTotal: 0,
+        checked: 0,
+        deactivated: 0,
+        unblocked: 0,
+        active: 0,
+        suspected: 0,
+        skippedCached: 0,
+        scrolls: 0,
+        errors: 0,
+      },
+      liveFrame: null,
+      auditFrames: [],
+      items: [],
+      newActiveKeys: [],
+      logs: [],
+    };
+  }
+
+  function startJob(params = {}) {
+    if (activeJob && activeJob.status === 'running') {
+      const err = new Error('已有正在运行的清理/预检查任务，请先停止当前任务');
+      err.code = 'JOB_ALREADY_RUNNING';
+      throw err;
+    }
+    const job = createJobObject(params);
+    activeJob = job;
+    setImmediate(() => { runJobLoop(job, params); });
+    return snapshotJob(job);
+  }
+
+  async function runBatchSync(params = {}) {
+    if (activeJob && activeJob.status === 'running') {
+      const err = new Error('已有正在运行的任务');
+      err.code = 'JOB_ALREADY_RUNNING';
+      throw err;
+    }
+    const job = createJobObject(params);
+    activeJob = job;
+    await runJobLoop(job, params);
+    return snapshotJob(job);
+  }
+
+  function getJobStatus() {
+    return snapshotJob(activeJob);
+  }
+
+  function stopJob() {
+    if (activeJob && activeJob.status === 'running') {
+      activeJob.stopRequested = true;
+      pushLog(activeJob, 'warn', '已收到停止指令，等待当前步骤安全结束...');
+    }
+    return snapshotJob(activeJob);
+  }
+
+  return {
+    inspectScreen,
+    startJob,
+    runBatchSync,
+    getJobStatus,
+    stopJob,
+  };
+}
+
+module.exports = {
+  createMacAppRunner,
+};

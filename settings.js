@@ -6,7 +6,8 @@
   const $ = (id) => document.getElementById(id);
 
   const DEFAULTS = {
-    driver: 'iphone_mirror',
+    driver: 'mac_app',
+    defaultMode: 'precheck',
     batchRemoveLimit: 5,
     maxInspect: 30,
     scanScope: 'fast_named',
@@ -38,7 +39,10 @@
     $('s-batch-remove').value = String(removeLimit);
     highlightPreset(removeLimit);
     $('s-max-inspect').value = String(clampInt(merged.maxInspect, 1, 1500, DEFAULTS.maxInspect));
-    $('s-driver').value = merged.driver === 'adb' ? 'adb' : 'iphone_mirror';
+    $('s-driver').value =
+      merged.driver === 'adb' || merged.driver === 'iphone_mirror' || merged.driver === 'mac_app'
+        ? merged.driver
+        : 'mac_app';
     $('s-scope').value = merged.scanScope === 'full' ? 'full' : 'fast_named';
     $('s-min-delay').value = String(clampInt(merged.minDelayMs, 500, 15000, DEFAULTS.minDelayMs));
     $('s-max-delay').value = String(clampInt(merged.maxDelayMs, 800, 20000, DEFAULTS.maxDelayMs));
@@ -73,7 +77,11 @@
 
     const next = {
       ...existingKv,
-      driver: $('s-driver').value === 'adb' ? 'adb' : 'iphone_mirror',
+      driver:
+        $('s-driver').value === 'adb' || $('s-driver').value === 'iphone_mirror' || $('s-driver').value === 'mac_app'
+          ? $('s-driver').value
+          : 'mac_app',
+      defaultMode: 'precheck',
       batchRemoveLimit,
       maxInspect,
       scanScope: $('s-scope').value === 'full' ? 'full' : 'fast_named',

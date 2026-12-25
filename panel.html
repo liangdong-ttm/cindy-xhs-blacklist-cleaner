@@ -12,10 +12,10 @@
       <div class="hero-main">
         <div class="hero-title-row">
           <h1 id="t-title">小红书黑名单清理控制台</h1>
-          <span class="pill pill-accent" id="t-badge">全链路截图留痕 · 高速双引擎</span>
+          <span class="pill pill-accent" id="t-badge">预检查安全模式 · 三引擎（Mac版 / iPhone镜像 / Android）</span>
         </div>
         <p class="subtitle" id="t-subtitle">
-          1. 高速扫描黑名单并把每次翻页、点击坐标红十字、详情页双信号核验画面实时输出到控制台；2. 人工审核置顶的已注销账号并勾选后，走「发私信 → 右上角 ... → 关闭加入黑名单开关」解除拉黑，全程保留删前/删后截图档案。
+          1. <strong>预检查模式（默认只读零删除）</strong>：先无损提取黑名单数据与「用户已注销 + 小红书号：(null)」双信号证据清单，支持导出 CSV / HTML 人工核对；2. 核对无误勾选后再按单批安全上限（默认 5 人）解除拉黑，全程保留红十字截图档案。
         </p>
       </div>
       <div class="hero-actions">
@@ -28,15 +28,16 @@
     <section class="grid-top">
       <div class="card">
         <div class="card-head">
-          <h2 id="t-device-card">步骤 1：连接设备（iPhone 镜像 / Android）</h2>
+          <h2 id="t-device-card">步骤 1：连接小红书（Mac 版 / iPhone 镜像 / Android）</h2>
           <span class="status-dot" id="device-status-pill">未检测</span>
         </div>
-        <div class="device-meta" id="device-meta">点击「刷新设备」检查 iPhone 镜像窗口或 Android ADB 连接。</div>
+        <div class="device-meta" id="device-meta">点击「刷新设备」自动检测已打开的 Mac 版小红书、iPhone 镜像或 Android 设备。</div>
         <div class="field-row">
           <label class="field">
             <span id="t-label-driver">控制引擎</span>
             <select id="select-driver">
-              <option value="iphone_mirror">macOS + iPhone 镜像（推荐 iPhone 用户 · SCK 高速内存截屏）</option>
+              <option value="mac_app">Mac 版小红书 App（最推荐 · 原生无障碍精准识别，无视窗口缩放）</option>
+              <option value="iphone_mirror">macOS + iPhone 镜像（推荐 iPhone 用户 · SCK 内存截屏）</option>
               <option value="adb">Android 手机 / 模拟器（ADB USB 调试）</option>
             </select>
           </label>
@@ -105,9 +106,10 @@
         </div>
 
         <div class="action-bar">
-          <button class="btn btn-primary" id="btn-scan" type="button">1. 扫描生成报告（只读）</button>
-          <button class="btn btn-danger-outline" id="btn-delete-selected" type="button" disabled>2. 删除选中账号 (0)</button>
+          <button class="btn btn-primary" id="btn-scan" type="button">1. 预检查模式（只读提取核对清单）</button>
+          <button class="btn btn-danger-outline" id="btn-delete-selected" type="button" disabled>2. 核对后删除选中 (0)</button>
           <button class="btn btn-danger" id="btn-stop" type="button" disabled>立即停止</button>
+          <button class="btn btn-ghost" id="btn-export-csv" type="button">导出 CSV 核对表</button>
           <button class="btn btn-ghost" id="btn-export-html" type="button">导出 HTML 留痕报告</button>
           <button class="btn btn-ghost" id="btn-export-json" type="button">导出 JSON</button>
           <button class="btn btn-ghost" id="btn-clear-cache" type="button">清空活跃缓存</button>

@@ -8,13 +8,15 @@ const { resolveAdbBinary, createAdbClient } = require('./adb.cjs');
 const { createRunner } = require('./runner.cjs');
 const { createMirrorClient } = require('./mirror.cjs');
 const { createMirrorRunner } = require('./mirror-runner.cjs');
+const { createMacAppClient } = require('./mac-app.cjs');
+const { createMacAppRunner } = require('./mac-app-runner.cjs');
 
 const GITHUB_REPO = 'liangdong-ttm/cindy-xhs-blacklist-cleaner';
 const PLUGIN_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || '1.4.0';
+    return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'ghost.json'), 'utf8')).version || '1.5.0';
   } catch {
-    return '1.4.0';
+    return '1.5.0';
   }
 })();
 
@@ -22,10 +24,22 @@ let cachedAdbRunner = null;
 let cachedAdbRunnerKey = null;
 let cachedMirrorClient = null;
 let cachedMirrorRunner = null;
+let cachedMacClient = null;
+let cachedMacRunner = null;
 let activeRunner = null;
 
 function reply(message) {
   process.stdout.write(JSON.stringify(message) + '\n');
+}
+
+function getMacClientAndRunner() {
+  if (!cachedMacClient) {
+    cachedMacClient = createMacAppClient();
+  }
+  if (!cachedMacRunner) {
+    cachedMacRunner = createMacAppRunner(cachedMacClient);
+  }
+  return { client: cachedMacClient, runner: cachedMacRunner };
 }
 
 function getMirrorClientAndRunner() {
@@ -40,20 +54,49 @@ function getMirrorClientAndRunner() {
 
 async function resolveEffectiveDriver(params = {}) {
   const req = String(params.driver || '').trim().toLowerCase();
+  if (req === 'mac_app') return 'mac_app';
   if (req === 'iphone_mirror') return 'iphone_mirror';
   if (req === 'adb') return 'adb';
   if (params.serial || params.adbPath) return 'adb';
 
   if (process.platform === 'darwin') {
     try {
+      const { client } = getMacClientAndRunner();
+      const status = await client.status();
+      if (status && status.found) return 'mac_app';
+    } catch {}
+    try {
       const { client } = getMirrorClientAndRunner();
       const status = await client.status();
       if (status && status.found) return 'iphone_mirror';
-    } catch {
-      // Fall through to adb
-    }
+    } catch {}
   }
   return 'adb';
+}
+
+async function ensureMacAppReady() {
+  if (process.platform !== 'darwin') {
+    const err = new Error('Mac 版小红书模式仅支持 macOS（Apple Silicon Mac 上安装的 App Store 小红书）。请切换到 Android ADB 模式。');
+    err.code = 'UNSUPPORTED_PLATFORM';
+    throw err;
+  }
+  const { client, runner } = getMacClientAndRunner();
+  const status = await client.status();
+  if (!status || !status.found) {
+    const err = new Error(
+      '未检测到正在运行的 Mac 版小红书窗口。请先在 Mac 上打开小红书 App 并进入 设置 → 隐私设置 → 黑名单（勿最小化）。'
+    );
+    err.code = 'MAC_XHS_WINDOW_NOT_FOUND';
+    throw err;
+  }
+  if (status.accessibilityGranted === false) {
+    const err = new Error(
+      '缺少 macOS「辅助功能」权限，无法读取 Mac 版小红书无障碍节点或执行点击。请在 系统设置 → 隐私与安全性 → 辅助功能 中允许 Cindy / 终端。'
+    );
+    err.code = 'ACCESSIBILITY_DENIED';
+    throw err;
+  }
+  return { macStatus: status, runner };
 }
 
 async function ensureMirrorReady(requireInputControl = true) {
@@ -165,6 +208,19 @@ async function getAdbStatus(params = {}) {
   };
 }
 
+async function getMacAppStatus() {
+  if (process.platform !== 'darwin') {
+    return {
+      driver: 'mac_app',
+      platform: process.platform,
+      macApp: { ok: false, found: false, unsupportedPlatform: true, message: 'Mac 版小红书模式仅支持 macOS。' },
+    };
+  }
+  const { client } = getMacClientAndRunner();
+  const macApp = await client.status();
+  return { driver: 'mac_app', platform: process.platform, macApp };
+}
+
 async function getMirrorStatus() {
   if (process.platform !== 'darwin') {
     return {
@@ -195,121 +251,106 @@ async function handleRequest(request) {
     return getAdbStatus(params);
   }
 
+  if (method === 'mac_app/status') {
+    return getMacAppStatus();
+  }
+
   if (method === 'mirror/status') {
     return getMirrorStatus();
   }
 
   if (method === 'driver/status') {
     const req = String(params.driver || '').trim().toLowerCase();
-    if (req === 'iphone_mirror') {
-      return getMirrorStatus();
-    }
-    if (req === 'adb') {
-      return getAdbStatus(params);
-    }
-    // Auto mode: return mirror status on macOS if found, else adb status alongside mirror summary
+    if (req === 'mac_app') return getMacAppStatus();
+    if (req === 'iphone_mirror') return getMirrorStatus();
+    if (req === 'adb') return getAdbStatus(params);
     if (process.platform === 'darwin') {
+      const macRes = await getMacAppStatus();
+      if (macRes.macApp && macRes.macApp.found) return macRes;
       const mRes = await getMirrorStatus();
-      if (mRes.mirror && mRes.mirror.found) {
-        return mRes;
-      }
+      if (mRes.mirror && mRes.mirror.found) return { ...mRes, macApp: macRes.macApp };
       const aRes = await getAdbStatus(params);
-      return { ...aRes, mirror: mRes.mirror };
+      return { ...aRes, macApp: macRes.macApp, mirror: mRes.mirror };
     }
     return getAdbStatus(params);
   }
 
   if (method === 'blacklist/inspect_screen') {
     const driver = await resolveEffectiveDriver(params);
+    if (driver === 'mac_app') {
+      const { macStatus, runner } = await ensureMacAppReady();
+      const result = await runner.inspectScreen(params);
+      return { driver: 'mac_app', macApp: macStatus, ...result };
+    }
     if (driver === 'iphone_mirror') {
       const { mirrorStatus, runner } = await ensureMirrorReady(false);
       const result = await runner.inspectScreen(params);
-      return {
-        driver: 'iphone_mirror',
-        mirror: mirrorStatus,
-        ...result,
-      };
+      return { driver: 'iphone_mirror', mirror: mirrorStatus, ...result };
     }
     const { adbInfo, targetSerial, runner } = await getAdbRunnerAndClient(params);
     const result = await runner.inspectScreen(params);
-    return {
-      driver: 'adb',
-      adb: adbInfo,
-      serial: targetSerial,
-      ...result,
-    };
+    return { driver: 'adb', adb: adbInfo, serial: targetSerial, ...result };
   }
 
   if (method === 'blacklist/start') {
     const driver = await resolveEffectiveDriver(params);
+    if (driver === 'mac_app') {
+      const { macStatus, runner } = await ensureMacAppReady();
+      activeRunner = runner;
+      return { driver: 'mac_app', macApp: macStatus, job: runner.startJob(params) };
+    }
     if (driver === 'iphone_mirror') {
       const { mirrorStatus, runner } = await ensureMirrorReady(true);
       activeRunner = runner;
-      const job = runner.startJob(params);
-      return {
-        driver: 'iphone_mirror',
-        mirror: mirrorStatus,
-        job,
-      };
+      return { driver: 'iphone_mirror', mirror: mirrorStatus, job: runner.startJob(params) };
     }
     const { adbInfo, targetSerial, runner } = await getAdbRunnerAndClient(params);
     activeRunner = runner;
-    const job = runner.startJob(params);
-    return {
-      driver: 'adb',
-      adb: adbInfo,
-      serial: targetSerial,
-      job,
-    };
+    return { driver: 'adb', adb: adbInfo, serial: targetSerial, job: runner.startJob(params) };
   }
 
   if (method === 'blacklist/run_batch') {
     const driver = await resolveEffectiveDriver(params);
+    if (driver === 'mac_app') {
+      const { macStatus, runner } = await ensureMacAppReady();
+      activeRunner = runner;
+      return { driver: 'mac_app', macApp: macStatus, job: await runner.runBatchSync(params) };
+    }
     if (driver === 'iphone_mirror') {
       const { mirrorStatus, runner } = await ensureMirrorReady(true);
       activeRunner = runner;
-      const job = await runner.runBatchSync(params);
-      return {
-        driver: 'iphone_mirror',
-        mirror: mirrorStatus,
-        job,
-      };
+      return { driver: 'iphone_mirror', mirror: mirrorStatus, job: await runner.runBatchSync(params) };
     }
     const { adbInfo, targetSerial, runner } = await getAdbRunnerAndClient(params);
     activeRunner = runner;
-    const job = await runner.runBatchSync(params);
-    return {
-      driver: 'adb',
-      adb: adbInfo,
-      serial: targetSerial,
-      job,
-    };
+    return { driver: 'adb', adb: adbInfo, serial: targetSerial, job: await runner.runBatchSync(params) };
   }
 
   if (method === 'blacklist/job_status') {
-    const runner = activeRunner || cachedMirrorRunner || cachedAdbRunner;
-    if (!runner) {
-      return { job: { status: 'idle', jobId: null } };
-    }
+    const runner = activeRunner || cachedMacRunner || cachedMirrorRunner || cachedAdbRunner;
+    if (!runner) return { job: { status: 'idle', jobId: null } };
     return { job: runner.getJobStatus() };
   }
 
   if (method === 'blacklist/stop') {
-    const runner = activeRunner || cachedMirrorRunner || cachedAdbRunner;
-    if (!runner) {
-      return { job: { status: 'idle', jobId: null } };
-    }
+    const runner = activeRunner || cachedMacRunner || cachedMirrorRunner || cachedAdbRunner;
+    if (!runner) return { job: { status: 'idle', jobId: null } };
     return { job: runner.stopJob() };
   }
 
   if (method === 'diagnostics/export') {
-    const runner = activeRunner || cachedMirrorRunner || cachedAdbRunner;
+    const runner = activeRunner || cachedMacRunner || cachedMirrorRunner || cachedAdbRunner;
     const job = runner ? runner.getJobStatus() : { status: 'idle', stats: {}, logs: [], auditFrames: [] };
 
     let driverStatus = null;
     try {
       const drv = await resolveEffectiveDriver(params);
-      driverStatus = drv === 'iphone_mirror' ? await getMirrorStatus() : await getAdbStatus(params);
+      driverStatus =
+        drv === 'mac_app'
+          ? await getMacAppStatus()
+          : drv === 'iphone_mirror'
+          ? await getMirrorStatus()
+          : await getAdbStatus(params);
     } catch (e) {
       driverStatus = { error: e.message || String(e) };
     }
@@ -318,7 +359,10 @@ async function handleRequest(request) {
     if (params.captureLiveFrame !== false) {
       try {
         const drv = await resolveEffectiveDriver(params);
-        if (drv === 'iphone_mirror') {
+        if (drv === 'mac_app') {
+          const { runner: macRunner } = await ensureMacAppReady();
+          liveInspect = await macRunner.inspectScreen({ includeScreenshot: true });
+        } else if (drv === 'iphone_mirror') {
           const { runner: mRunner } = await ensureMirrorReady(false);
           liveInspect = await mRunner.inspectScreen({ includeScreenshot: true });
         } else {

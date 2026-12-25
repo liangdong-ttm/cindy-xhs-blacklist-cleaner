@@ -1,34 +1,34 @@
 {
   "name": "XHS Blacklist Cleaner",
-  "description": "Dual-engine (macOS iPhone Mirroring + Android ADB) Xiaohongshu blacklist cleaner with configurable per-batch safety caps (default 5), red-crosshair visual audit trail, and built-in GitHub Issue feedback assistant.",
-  "whenToUse": "When the user wants to clean up their Xiaohongshu blacklist via iPhone Mirroring or Android ADB, check per-batch limits, generate a visual report of deactivated accounts, unblock cancelled users, or export diagnostics to report an issue",
+  "description": "Tri-engine (Mac Xiaohongshu App via native AX, macOS iPhone Mirroring, Android ADB) cleaner with a read-only Precheck Mode, configurable per-batch cap (default 5), visual audit trail, and GitHub Issue reporter Skill.",
+  "whenToUse": "When the user wants to precheck or clean up their Xiaohongshu blacklist via the Mac Xiaohongshu App, iPhone Mirroring, or Android ADB, export a CSV/HTML verification checklist, check per-batch limits, or report an issue",
   "panel": {
     "title": "XHS Blacklist Cleaner"
   },
   "tools": {
     "xhs_blacklist_device_status": {
-      "description": "Check macOS iPhone Mirroring window & Screen Recording/Accessibility permissions, or check local adb and connected Android devices/emulators, along with active safety limits.",
+      "description": "Check open Mac Xiaohongshu App window (AX/Screen Recording permissions), macOS iPhone Mirroring, or local Android adb status along with active safety limits.",
       "parameters": {
         "/properties/driver": {
           "title": "Control driver",
-          "description": "Optional. auto prefers open iPhone Mirroring on macOS then falls back to adb; or explicitly pick iphone_mirror or adb."
+          "description": "Optional. auto prefers Mac Xiaohongshu App -> iPhone Mirroring -> adb; or pick mac_app, iphone_mirror, or adb."
         },
         "/properties/adbPath": {
           "title": "Custom adb path",
-          "description": "Optional (Android ADB only). Leave blank to auto-detect Cindy-managed adb, Android SDK, or PATH."
+          "description": "Optional (Android ADB only)."
         },
         "/properties/serial": {
           "title": "Device serial",
-          "description": "Optional (Android ADB only) target Android device serial."
+          "description": "Optional (Android ADB only)."
         }
       }
     },
     "xhs_blacklist_inspect_screen": {
-      "description": "Read-only inspection of the current phone screen (iPhone Mirroring Vision OCR or Android UI tree) to identify blacklist list, profile detail, chat, or chat settings screens.",
+      "description": "Read-only inspection of the current Xiaohongshu screen (Mac App AX tree, iPhone Mirroring OCR, or Android UI tree).",
       "parameters": {
         "/properties/driver": {
           "title": "Control driver",
-          "description": "Optional. auto, iphone_mirror, or adb."
+          "description": "Optional. auto, mac_app, iphone_mirror, or adb."
         },
         "/properties/adbPath": {
           "title": "Custom adb path",
@@ -40,28 +40,28 @@
         },
         "/properties/strictDualSignal": {
           "title": "Strict dual-signal verification",
-          "description": "Default true: require both deactivated name and null Red ID on the profile page."
+          "description": "Default true: require both deactivated name and null Red ID."
         },
         "/properties/includeXml": {
           "title": "Include raw XML",
-          "description": "Optional (Android ADB only) debugging flag to include raw uiautomator XML."
+          "description": "Optional (Android ADB only)."
         }
       }
     },
     "xhs_blacklist_run_batch": {
-      "description": "Run a bounded read-only scan or safe unblock batch (via Message -> Chat Settings -> Blacklist switch OFF) using the plugin Settings safety cap (default 5 unblocks per batch) and returning explicit per-batch operation counts.",
+      "description": "Run Precheck Mode (default read-only, zero unblocks, extracts deactivated account list for review) or Clean Mode (bounded by Plugin Settings cap, default 5/batch) with clear per-batch operation counts.",
       "parameters": {
         "/properties/driver": {
           "title": "Control driver",
-          "description": "Optional. auto, iphone_mirror, or adb."
+          "description": "Optional. auto, mac_app, iphone_mirror, or adb."
         },
         "/properties/mode": {
           "title": "Run mode",
-          "description": "scan builds a verification list without unblocking; clean unblocks dual-signal confirmed deactivated users."
+          "description": "Default precheck (read-only verification, zero unblocks; scan is an alias); clean unblocks confirmed deactivated accounts up to batchRemoveLimit."
         },
         "/properties/scanScope": {
           "title": "Scan scope",
-          "description": "fast_named checks rows labeled deactivated first; full opens every uncached user profile."
+          "description": "fast_named checks rows labeled deactivated first; full checks every uncached profile."
         },
         "/properties/maxInspect": {
           "title": "Max users to inspect",
@@ -69,7 +69,7 @@
         },
         "/properties/batchRemoveLimit": {
           "title": "Max unblocks per batch",
-          "description": "Optional. Defaults to Plugin Settings (default 5, range 1–50) to prevent mistakes or risk control."
+          "description": "Optional (clean mode only). Defaults to Plugin Settings (default 5, range 1–50)."
         },
         "/properties/strictDualSignal": {
           "title": "Strict dual-signal verification",
@@ -77,7 +77,7 @@
         },
         "/properties/serial": {
           "title": "Device serial",
-          "description": "Optional (Android ADB only) target device serial."
+          "description": "Optional (Android ADB only)."
         },
         "/properties/adbPath": {
           "title": "Custom adb path",
@@ -86,19 +86,19 @@
       }
     },
     "xhs_blacklist_collect_diagnostics": {
-      "description": "Export a sanitized diagnostics bundle (environment, operation counts, recent logs, audit & live screenshots, plus a pre-filled GitHub Issue template and URL) for bug reporting.",
+      "description": "Export a sanitized diagnostics bundle (environment, operation counts, recent logs, audit & live screenshots, plus pre-filled GitHub Issue template and URL).",
       "parameters": {
         "/properties/problemSummary": {
           "title": "Problem summary",
-          "description": "Optional summary of what went wrong to pre-fill in the GitHub Issue template."
+          "description": "Optional summary of what went wrong."
         },
         "/properties/captureLiveFrame": {
           "title": "Include live screen snapshot",
-          "description": "Default true: capture current screen into the local diagnostics folder."
+          "description": "Default true."
         },
         "/properties/driver": {
           "title": "Control driver",
-          "description": "Optional. auto, iphone_mirror, or adb."
+          "description": "Optional. auto, mac_app, iphone_mirror, or adb."
         },
         "/properties/serial": {
           "title": "Device serial",
