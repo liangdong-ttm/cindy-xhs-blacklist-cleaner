@@ -169,11 +169,12 @@ cindy.onHostMessage(async function (msg) {
             ? args.cachedActiveKeys
             : (saved.skipCachedActive !== false && Array.isArray(saved.cachedActiveKeys) ? saved.cachedActiveKeys : []),
         },
-        { callId: msg.callId, timeoutMs: 120000, maxTotalMs: 300000 }
+        { callId: msg.callId, timeoutMs: 480000, maxTotalMs: 600000 }
       );
 
       const job = result && result.job ? result.job : {};
       const st = job.stats || {};
+      const dbg = job.debugSummary || null;
       const isPrecheck = mode !== 'clean';
       const operationSummary = {
         mode,
@@ -186,9 +187,14 @@ cindy.onHostMessage(async function (msg) {
         batchRemoveLimit,
         errorsCount: st.errors || 0,
         stopReason: job.stopReason || null,
+        debugLogPath: job.debugLogPath || (dbg && dbg.debugLogPath) || null,
+        debugSummary: dbg,
         progressText:
           (isPrecheck ? '[预检查模式·只读零删除] ' : '[清理模式] ') +
-          `本轮操作数量：扫描 ${st.listedTotal || 0} 行 · 核验详情 ${st.checked || 0}/${maxInspect} 人 · 确认已注销 ${st.deactivated || 0} 人 · 实际解除拉黑 ${st.unblocked || 0}/${batchRemoveLimit} 人 · 异常 ${st.errors || 0}` +
+          `本轮操作数量：扫描 ${st.listedTotal || 0} 行 · 核验详情 ${st.checked || 0}/${maxInspect} 人 · 发现已注销 ${st.deactivated || 0} 人 · 实际解除拉黑 ${st.unblocked || 0}/${batchRemoveLimit} 人 · 异常 ${st.errors || 0}` +
+          (dbg
+            ? ` · 滚动 ${dbg.scrolls || 0} 次 / 跳行告警 ${dbg.overlapZeroGaps || 0} / 回顶 ${dbg.topResets || 0} / 慢分页等待 ${dbg.paginationWaits || 0}（最慢 ${dbg.maxPageLoadMs || 0}ms）`
+            : '') +
           (job.stopReason ? `（${job.stopReason}）` : ''),
       };
 
@@ -198,6 +204,8 @@ cindy.onHostMessage(async function (msg) {
         ok: true,
         result: {
           ...result,
+          debugLogPath: job.debugLogPath || (dbg && dbg.debugLogPath) || null,
+          debugSummary: dbg,
           operationSummary,
         },
       });

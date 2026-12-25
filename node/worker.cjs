@@ -456,6 +456,24 @@ async function handleRequest(request) {
           ]
         : [];
 
+    const dbgSummary = job.debugSummary || null;
+    const debugTraceSection =
+      dbgSummary
+        ? [
+            ``,
+            `## 分页与去重自检指标（Debug Telemetry）`,
+            `- 结构化调试日志路径：\`${dbgSummary.debugLogPath || job.debugLogPath || '无'}\``,
+            `- 滚动 \`${dbgSummary.scrolls || 0}\` 次 · 唯一去重 \`${dbgSummary.uniqueListed || 0}\` 人 · 原始可见行累计 \`${dbgSummary.rawRowsSeen || 0}\` · 拼接流长度 \`${dbgSummary.streamLen || 0}\``,
+            `- 零重叠跳行告警 \`${dbgSummary.overlapZeroGaps || 0}\` 次 · 自动回顶续扫 \`${dbgSummary.topResets || 0}\` 次 · 加载转圈命中 \`${dbgSummary.spinnerHits || 0}\` 次 · 慢分页等待 \`${dbgSummary.paginationWaits || 0}\` 次（最慢 \`${dbgSummary.maxPageLoadMs || 0}ms\`） · 见到底部横幅 \`${Boolean(dbgSummary.endBannerSeen)}\``,
+            dbgSummary.anomalies && dbgSummary.anomalies.length > 0
+              ? `- 触发的自检告警：${dbgSummary.anomalies.map((a) => `\`${a.code}\`(${a.detail})`).join('；')}`
+              : `- 触发的自检告警：无`,
+            ...(Array.isArray(dbgSummary.tailTrace) && dbgSummary.tailTrace.length > 0
+              ? ['', '```text', ...dbgSummary.tailTrace.slice(-25), '```']
+              : []),
+          ]
+        : [];
+
     const issueTitle = `[Bug] ${job.stopReason || liveInspect?.detectedPage || '使用异常'} (v${PLUGIN_VERSION})`;
     const markdown = [
       `## 问题描述`,
@@ -482,6 +500,7 @@ async function handleRequest(request) {
       ...(savedScreenshots.length > 0
         ? savedScreenshots.map((s) => `- \`${s.filename}\` — ${s.label}`)
         : ['- （当前无自动截屏，请手动粘贴手机/控制台截图）']),
+      ...debugTraceSection,
       ...controlsSection,
       ``,
       `## 最近运行日志`,
@@ -509,6 +528,8 @@ async function handleRequest(request) {
             error: job.error || null,
             stats,
             metrics: job.metrics || null,
+            debugLogPath: job.debugLogPath || null,
+            debugSummary: dbgSummary,
           },
           recentLogs,
           savedScreenshots,

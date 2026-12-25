@@ -123,6 +123,13 @@ function buildLocationHint(prevAnchor, nextAnchor, slotOffset) {
 function createRollingBlacklistTracker() {
   const stream = []; // [{ displayName, listLooksDeactivated, rowKey, anchor, locationHint }]
   let lastResynced = false;
+  let lastMeta = {
+    matchMode: 'init',
+    overlap: 0,
+    earlierStart: -1,
+    streamLen: 0,
+    resynced: false,
+  };
 
   function findTailOverlap(rows) {
     if (stream.length === 0 || rows.length === 0) return 0;
@@ -242,6 +249,7 @@ function createRollingBlacklistTracker() {
 
   function resolveScreen(rawRows) {
     const rows = Array.isArray(rawRows) ? rawRows : [];
+    const hadStream = stream.length > 0;
     lastResynced = false;
 
     // 1) Strong normal downward scroll overlap (k >= 2, or k === 1 on a 1-row screen)
@@ -260,6 +268,7 @@ function createRollingBlacklistTracker() {
       for (let i = tailOverlap; i < rows.length; i++) {
         out.push(appendNewRow(rows[i], rows, i));
       }
+      lastMeta = { matchMode: 'tail', overlap: tailOverlap, earlierStart: -1, streamLen: stream.length, resynced: false };
       return out;
     }
 
@@ -269,6 +278,7 @@ function createRollingBlacklistTracker() {
       lastResynced = earlierStart + rows.length < stream.length;
       const out = [];
       let cursor = earlierStart;
+      let matchedCount = 0;
       for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
         let matchedIdx = -1;
@@ -279,6 +289,7 @@ function createRollingBlacklistTracker() {
           }
         }
         if (matchedIdx >= 0) {
+          matchedCount++;
           const existing = stream[matchedIdx];
           out.push({
             ...row,
@@ -301,6 +312,7 @@ function createRollingBlacklistTracker() {
           });
         }
       }
+      lastMeta = { matchMode: 'earlier_resync', overlap: matchedCount, earlierStart, streamLen: stream.length, resynced: lastResynced };
       return out;
     }
 
@@ -317,6 +329,7 @@ function createRollingBlacklistTracker() {
       for (let i = 1; i < rows.length; i++) {
         out.push(appendNewRow(rows[i], rows, i));
       }
+      lastMeta = { matchMode: 'tail_weak', overlap: 1, earlierStart: -1, streamLen: stream.length, resynced: false };
       return out;
     }
 
@@ -325,18 +338,27 @@ function createRollingBlacklistTracker() {
     for (let i = 0; i < rows.length; i++) {
       out.push(appendNewRow(rows[i], rows, i));
     }
+    lastMeta = {
+      matchMode: hadStream ? 'gap_new' : 'first',
+      overlap: 0,
+      earlierStart: -1,
+      streamLen: stream.length,
+      resynced: false,
+    };
     return out;
   }
 
   function reset() {
     stream.length = 0;
     lastResynced = false;
+    lastMeta = { matchMode: 'init', overlap: 0, earlierStart: -1, streamLen: 0, resynced: false };
   }
 
   return {
     resolveScreen,
     reset,
     wasResynced: () => lastResynced,
+    getLastMatchMeta: () => ({ ...lastMeta }),
     getStreamLength: () => stream.length,
   };
 }
@@ -384,8 +406,9 @@ function parseMacBlacklistRows(nodes, options = {}) {
   );
   const isEmptyList = all.some((n) => /(暂无黑名单|还没有拉黑|黑名单为空|No blocked)/i.test(nodeText(n)));
   const isLoading = all.some((n) => /^(进行中|加载中|正在加载|努力加载中|In progress|Loading)\.{0,3}$/i.test(nodeText(n)));
+  const isEndBanner = all.some((n) => /^(没有更多了|已经到底了|已加载全部|到底了|- THE END -|No more)\.{0,3}$/i.test(nodeText(n)));
   if (!header) {
-    return { isBlacklistPage: false, hasBlacklistHeader: false, isEmptyList, isLoading, rows: [] };
+    return { isBlacklistPage: false, hasBlacklistHeader: false, isEmptyList, isLoading, isEndBanner, rows: [] };
   }
 
   const headerBottom = Math.max(0.08, Number(header.relBottom || 0.10));
@@ -464,6 +487,7 @@ function parseMacBlacklistRows(nodes, options = {}) {
     hasBlacklistHeader: true,
     isEmptyList,
     isLoading,
+    isEndBanner,
     backButton: findBackButton(all),
     rows,
   };

@@ -1,5 +1,9 @@
 'use strict';
 
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
 const {
   createRollingBlacklistTracker,
   sanitizeAxControls,
@@ -26,12 +30,79 @@ function randomBetween(min, max, rng) {
 function createMacAppRunner(macClient, opts = {}) {
   const sleep = opts.sleep || defaultSleep;
   const rng = opts.rng || Math.random;
+  const isMockClock = Boolean(opts.sleep);
+  const debugLogDir = opts.debugLogDir || (isMockClock ? null : path.join(os.tmpdir(), 'cindy-xhs-blacklist-logs'));
 
   let activeJob = null;
 
   function pushLog(job, level, message) {
     job.logs.push({ at: new Date().toISOString(), level, message });
-    if (job.logs.length > 300) job.logs.splice(0, job.logs.length - 300);
+    if (job.logs.length > 360) job.logs.splice(0, job.logs.length - 360);
+  }
+
+  function addAnomaly(job, code, detail) {
+    if (!job || !job._debug) return;
+    if (!job._debug.anomalies.some((a) => a.code === code)) {
+      job._debug.anomalies.push({ at: new Date().toISOString(), code, detail });
+    }
+  }
+
+  function initDebugFile(job) {
+    if (!debugLogDir || opts.disableDebugFile) return null;
+    try {
+      fs.mkdirSync(debugLogDir, { recursive: true });
+      const filePath = path.join(debugLogDir, `${job.jobId}.jsonl`);
+      fs.writeFileSync(
+        filePath,
+        JSON.stringify({
+          at: new Date().toISOString(),
+          event: 'job_start',
+          jobId: job.jobId,
+          mode: job.mode,
+          limits: job.limits,
+        }) + '\n',
+        'utf8'
+      );
+      return filePath;
+    } catch {
+      return null;
+    }
+  }
+
+  function recordTrace(job, eventObj, compactLine) {
+    if (!job || !job._debug) return;
+    const entry = { at: new Date().toISOString(), ...eventObj };
+    if (compactLine) {
+      job._debug.tailTrace.push(compactLine);
+      if (job._debug.tailTrace.length > 35) {
+        job._debug.tailTrace.splice(0, job._debug.tailTrace.length - 35);
+      }
+    }
+    if (job.debugLogPath) {
+      try {
+        fs.appendFileSync(job.debugLogPath, JSON.stringify(entry) + '\n', 'utf8');
+      } catch {}
+    }
+  }
+
+  function buildDebugSummary(job) {
+    const d = job._debug || {};
+    return {
+      debugLogPath: job.debugLogPath || null,
+      scrolls: job.stats?.scrolls || 0,
+      uniqueListed: job.stats?.listedTotal || 0,
+      rawRowsSeen: d.rawRowsSeen || 0,
+      streamLen: d.streamLen || 0,
+      overlapZeroGaps: d.overlapZeroGaps || 0,
+      topResets: d.topResets || 0,
+      spinnerHits: d.spinnerHits || 0,
+      paginationWaits: d.paginationWaits || 0,
+      maxPageLoadMs: d.maxPageLoadMs || 0,
+      endBannerSeen: Boolean(d.endBannerSeen),
+      currentScrollDelta: d.currentScrollDelta || -32,
+      anomalies: Array.isArray(d.anomalies) ? d.anomalies.slice(-20) : [],
+      tailTrace: Array.isArray(d.tailTrace) ? d.tailTrace.slice(-25) : [],
+    };
   }
 
   function pushAuditFrame(job, frame, targetProofArr) {
@@ -113,7 +184,9 @@ function createMacAppRunner(macClient, opts = {}) {
       auditFrames: job.auditFrames.slice(-120),
       items: sortReportItems(job.items),
       newActiveKeys: [...job.newActiveKeys],
-      logs: job.logs.slice(-120),
+      debugLogPath: job.debugLogPath || null,
+      debugSummary: buildDebugSummary(job),
+      logs: job.logs.slice(-150),
     };
   }
 
@@ -438,6 +511,63 @@ function createMacAppRunner(macClient, opts = {}) {
     return { ok: true, method: 'mac_app_im_switch', verifiedOff };
   }
 
+  /**
+   * Smart dynamic-pagination wait after scrolling:
+   * - Always lets scroll inertia & dynamic list render settle (default 1.1s~1.8s).
+   * - Actively detects "进行中 / 加载中" spinner and extends wait up to ~5.5s until new rows arrive.
+   * - Stops early as soon as new rows appear and spinner finishes, avoiding blind over-waiting.
+   */
+  async function waitForScrollArrival(job, params, prevRawSig, waitOpts = {}) {
+    const minSettleMs = Number(waitOpts.minSettleMs ?? 1100);
+    const maxWaitMs = Number(waitOpts.maxWaitMs ?? 2600);
+    const spinnerExtraMs = Number(waitOpts.spinnerExtraMs ?? 3200);
+    const pollStepMs = 400;
+    const t0 = Date.now();
+
+    await sleep(minSettleMs);
+
+    const maxNormalPolls = Math.max(1, Math.ceil(Math.max(0, maxWaitMs - minSettleMs) / pollStepMs));
+    const maxSpinnerPolls = Math.max(maxNormalPolls + 2, Math.ceil(Math.max(0, maxWaitMs + spinnerExtraMs - minSettleMs) / pollStepMs));
+    let sawSpinner = false;
+    let isEndBanner = false;
+    let changed = false;
+    let loggedSpinner = false;
+
+    for (let p = 0; p < maxSpinnerPolls; p++) {
+      if (job && job.stopRequested) break;
+      const probe = await macClient.inspect({ includeShot: false });
+      if (!probe || !probe.ok) break;
+      const parsed = parseMacBlacklistRows(probe.nodes || [], params);
+      const rawSig = (parsed.rows || []).map((r) => r.displayName).join('|');
+      if (parsed.isEndBanner) isEndBanner = true;
+      if (parsed.isLoading) {
+        sawSpinner = true;
+        if (job && job._debug) job._debug.spinnerHits++;
+        if (!loggedSpinner) {
+          loggedSpinner = true;
+          pushLog(job, 'info', `[DEBUG·动态加载] 第 ${job.stats.scrolls} 次下滑检测到列表加载中（进行中），继续等待服务端返回...`);
+        }
+      }
+      if (rawSig && rawSig !== prevRawSig) {
+        changed = true;
+        if (!parsed.isLoading) break;
+      }
+      if (isEndBanner && !parsed.isLoading) break;
+      if (!sawSpinner && p + 1 >= maxNormalPolls) break;
+      if (!isMockClock && !sawSpinner && Date.now() - t0 >= maxWaitMs) break;
+      if (!isMockClock && sawSpinner && Date.now() - t0 >= maxWaitMs + spinnerExtraMs) break;
+      await sleep(pollStepMs);
+    }
+
+    const waitMs = Math.max(0, Date.now() - t0);
+    if (job && job._debug) {
+      if (sawSpinner || waitMs >= 1600) job._debug.paginationWaits++;
+      if (waitMs > job._debug.maxPageLoadMs) job._debug.maxPageLoadMs = waitMs;
+      if (isEndBanner) job._debug.endBannerSeen = true;
+    }
+    return { changed, waitMs, sawSpinner, isEndBanner };
+  }
+
   async function scrollBackToTop(params, job, maxUpScrolls = 45) {
     let prevTopSig = '';
     let sameCount = 0;
@@ -497,9 +627,14 @@ function createMacAppRunner(macClient, opts = {}) {
     let lastLoggedPageSig = '';
     let loggedFastForwardOnCurrentReset = false;
     let emptyLoadingRetries = 0;
+    let normalScrollDelta = -32;
+    let lastScrollWaitMs = 0;
+    let lastScrollSawSpinner = false;
+    let lastScreenEndBanner = false;
     let orderCounter = 0;
     let didRewindToTop = false;
     const initialSelectedCount = remainingKeys.size;
+    job.debugLogPath = initDebugFile(job);
 
     pushLog(
       job,
@@ -588,18 +723,89 @@ function createMacAppRunner(macClient, opts = {}) {
         // Stitch current screen into rolling global list so duplicate "用户已注销" rows across screens keep distinct context-anchored rowKeys,
         // and returning to top after a profile view / unblock re-syncs without double-counting or false END_OF_LIST!
         const stitchedRows = tracker.resolveScreen(rawListInfo.rows);
+        const matchMeta = tracker.getLastMatchMeta();
         const listInfo = { ...rawListInfo, rows: stitchedRows };
         const isFastForwardingResync = tracker.wasResynced();
-        if (isFastForwardingResync && !loggedFastForwardOnCurrentReset && visitedInRun.size >= 4) {
-          loggedFastForwardOnCurrentReset = true;
-          pushLog(
-            job,
-            'info',
-            `检测到返回黑名单后列表自动刷新回顶部，自动跳过已浏览的 ${uniqueListedKeys.size} 人并快速滚回上次进度继续...`
-          );
+        job._debug.rawRowsSeen += rawListInfo.rows.length;
+        job._debug.streamLen = matchMeta.streamLen;
+        if (rawListInfo.isEndBanner) {
+          lastScreenEndBanner = true;
+          job._debug.endBannerSeen = true;
         }
 
         const curPageSig = buildSig(listInfo.rows);
+        if (curPageSig !== lastLoggedPageSig) {
+          const compactTrace = `S${scrollCount} mode=${matchMeta.matchMode} rows=${listInfo.rows.length} ov=${matchMeta.overlap} uniq=${uniqueListedKeys.size} stream=${matchMeta.streamLen} wait=${lastScrollWaitMs}ms spin=${lastScrollSawSpinner ? 1 : 0} end=${rawListInfo.isEndBanner ? 1 : 0}`;
+          recordTrace(
+            job,
+            {
+              event: 'screen',
+              scroll: scrollCount,
+              matchMode: matchMeta.matchMode,
+              overlap: matchMeta.overlap,
+              earlierStart: matchMeta.earlierStart,
+              rowCount: listInfo.rows.length,
+              uniqueTotal: uniqueListedKeys.size,
+              streamLen: matchMeta.streamLen,
+              waitMs: lastScrollWaitMs,
+              sawSpinner: lastScrollSawSpinner,
+              isLoading: Boolean(rawListInfo.isLoading),
+              isEndBanner: Boolean(rawListInfo.isEndBanner),
+              firstRowKey: listInfo.rows[0]?.rowKey || null,
+              lastRowKey: listInfo.rows[listInfo.rows.length - 1]?.rowKey || null,
+            },
+            compactTrace
+          );
+
+          // Live Self-Check #1: Zero-overlap scroll gap detection -> shrink stride automatically!
+          if (matchMeta.matchMode === 'gap_new' && !isFastForwardingResync) {
+            job._debug.overlapZeroGaps++;
+            normalScrollDelta = Math.min(-22, normalScrollDelta + 4);
+            job._debug.currentScrollDelta = normalScrollDelta;
+            addAnomaly(job, 'GAP_DETECTED', `第 ${scrollCount} 屏与上一屏重叠 0 行，已将步长收敛为 ${normalScrollDelta}`);
+            pushLog(
+              job,
+              'warn',
+              `[DEBUG·跳行自检] 第 ${scrollCount} 屏与上一屏重叠 0 行（疑似动态加载跳跃或滚动过猛），已自动调小下次步长至 ${normalScrollDelta}`
+            );
+          }
+
+          // Live Self-Check #2: Periodic checkpoint every 10 scrolls for 1500-user observability
+          if (scrollCount > 0 && scrollCount % 10 === 0 && !isFastForwardingResync) {
+            pushLog(
+              job,
+              'info',
+              `[进度·自检] 第 ${scrollCount} 屏 · 已去重 ${uniqueListedKeys.size} 人 · 已发现已注销 ${job.stats.deactivated} 人 · 跳行告警 ${job._debug.overlapZeroGaps} 次 · 慢分页等待 ${job._debug.paginationWaits} 次（最慢 ${job._debug.maxPageLoadMs}ms）`
+            );
+          }
+        }
+
+        if (isFastForwardingResync && !loggedFastForwardOnCurrentReset && visitedInRun.size >= 4) {
+          loggedFastForwardOnCurrentReset = true;
+          job._debug.topResets++;
+          recordTrace(
+            job,
+            { event: 'top_reset_resync', earlierStart: matchMeta.earlierStart, uniqueTotal: uniqueListedKeys.size, topResets: job._debug.topResets },
+            `RESYNC#${job._debug.topResets} alignedIdx=${matchMeta.earlierStart} skip=${uniqueListedKeys.size}`
+          );
+          pushLog(
+            job,
+            'info',
+            `[DEBUG·回顶自检] 检测到返回黑名单后列表自动刷新回顶部（对齐历史第 ${matchMeta.earlierStart + 1} 条），自动跳过已浏览的 ${uniqueListedKeys.size} 人接续...`
+          );
+        }
+
+        if (uniqueListedKeys.size > 1600) {
+          addAnomaly(job, 'COUNT_EXCEEDS_1500', `去重行数达到 ${uniqueListedKeys.size}（超过常规 1500 上限）`);
+          if (uniqueListedKeys.size === 1601) {
+            pushLog(
+              job,
+              'warn',
+              `[DEBUG·异常自检] 去重行数已超过小红书常规 1500 上限（当前 ${uniqueListedKeys.size}），请检查调试日志：${job.debugLogPath || '(内存)'}`
+            );
+          }
+        }
+
         if (captureScreenshots && curPageSig !== lastLoggedPageSig && !isFastForwardingResync) {
           lastLoggedPageSig = curPageSig;
           const pageShot = await grabShot({ maxWidth: 340, quality: 0.6 });
@@ -608,6 +814,8 @@ function createMacAppRunner(macClient, opts = {}) {
             label: `黑名单第 ${scrollCount + 1} 屏（AX 精确识别 ${listInfo.rows.length} 行）`,
             imageDataUrl: pageShot,
           });
+        } else if (curPageSig !== lastLoggedPageSig) {
+          lastLoggedPageSig = curPageSig;
         }
 
         let nextRow = null;
@@ -710,14 +918,19 @@ function createMacAppRunner(macClient, opts = {}) {
 
         if (!nextRow) {
           const sig = curPageSig;
-          // True bottom check: ONLY count stall when a downward scroll leaves the EXACT SAME screen unchanged!
-          if (sig && sig === prevScrollSig) consecutiveSameScreen++;
-          else consecutiveSameScreen = 0;
+          const rawNameSig = (rawListInfo.rows || []).map((r) => r.displayName).join('|');
+          // True bottom check: ONLY count stall when a downward scroll leaves the EXACT SAME screen unchanged AND spinner is NOT active!
+          if (sig && sig === prevScrollSig && !rawListInfo.isLoading) consecutiveSameScreen++;
+          else if (sig !== prevScrollSig) consecutiveSameScreen = 0;
           prevScrollSig = sig;
 
-          // Require 3 unchanged screens (1 normal scroll + 2 strong pagination pull-ups) before declaring TRUE END_OF_LIST,
-          // because Mac Xiaohongshu loads only 10 rows on Page 1 and requires a strong pull-up to trigger server pagination!
-          if (consecutiveSameScreen >= 3 || scrollCount >= maxScrolls) {
+          // Require 3 unchanged screens (1 normal scroll + 2 strong pagination pull-ups with 1.4s~4.5s dynamic load waits),
+          // OR explicit end-of-list banner with unchanged screen, before declaring TRUE END_OF_LIST!
+          const confirmedBottom =
+            (lastScreenEndBanner && consecutiveSameScreen >= 1) ||
+            consecutiveSameScreen >= 3 ||
+            scrollCount >= maxScrolls;
+          if (confirmedBottom) {
             // In delete_selected mode, if we started mid-list / at bottom after precheck and haven't searched from the very top yet, rewind to top once!
             if (mode === 'delete_selected' && remainingKeys.size > 0 && !didRewindToTop && scrollCount < maxScrolls) {
               didRewindToTop = true;
@@ -728,6 +941,7 @@ function createMacAppRunner(macClient, opts = {}) {
               consecutiveSameScreen = 0;
               prevScrollSig = '';
               lastLoggedPageSig = '';
+              lastScreenEndBanner = false;
               loggedFastForwardOnCurrentReset = false;
               continue;
             }
@@ -745,34 +959,54 @@ function createMacAppRunner(macClient, opts = {}) {
 
             job.status = 'completed';
             job.stopReason = scrollCount >= maxScrolls ? 'MAX_SCROLLS_REACHED' : 'END_OF_LIST';
-            pushLog(job, 'info', `已扫描至黑名单底部（共去重浏览 ${job.stats.listedTotal} 条，发现已注销 ${job.stats.deactivated} 人）`);
+            pushLog(
+              job,
+              'info',
+              `已扫描至黑名单底部（共去重浏览 ${job.stats.listedTotal} 条，发现已注销 ${job.stats.deactivated} 人 · 滚动 ${scrollCount} 次 · 跳行告警 ${job._debug.overlapZeroGaps} 次 · 慢分页等待 ${job._debug.paginationWaits} 次）`
+            );
             break;
           }
 
-          // Adaptive scroll:
-          // - Normal/fast-forward scroll uses overlap-preserving stride (-32 / -36) so we NEVER skip screens.
-          // - Only when a scroll leaves the screen unchanged (e.g. Page 1 10-row floor or server pagination pause),
-          //   escalate to strong pull-up (-68 x 20) on retry #1 and double pull-up (-68 x 20 x 2) on retry #2!
+          // Adaptive scroll + smart 1.1s~5.5s dynamic pagination wait:
+          // - Normal/fast-forward scroll uses overlap-preserving stride (-32 or shrunk -24) and waits >= 1.1s for dynamic load.
+          // - When screen didn't move (Page 1 10-row floor or slow 1500-user server pagination), escalate to strong pull-up + extended wait!
+          let waitRes;
           if (consecutiveSameScreen === 1) {
+            pushLog(job, 'info', `[DEBUG·分页拉取] 第 ${scrollCount} 屏暂未出现新数据，执行强力上拉并等待动态加载（1.4s~3.6s）...`);
             await macClient.scroll(-68, 20);
             scrollCount++;
             job.stats.scrolls = scrollCount;
-            await sleep(850);
+            waitRes = await waitForScrollArrival(job, params, rawNameSig, {
+              minSettleMs: 1400,
+              maxWaitMs: 3600,
+              spinnerExtraMs: 3000,
+            });
           } else if (consecutiveSameScreen >= 2) {
+            pushLog(job, 'info', `[DEBUG·分页拉取] 再次执行双强拉确认是否还有下一页动态加载（1.8s~4.5s）...`);
             await macClient.scroll(-68, 20);
             await sleep(260);
             await macClient.scroll(-68, 20);
             scrollCount++;
             job.stats.scrolls = scrollCount;
-            await sleep(1050);
+            waitRes = await waitForScrollArrival(job, params, rawNameSig, {
+              minSettleMs: 1800,
+              maxWaitMs: 4500,
+              spinnerExtraMs: 3000,
+            });
           } else {
-            const scrollDelta = isFastForwardingResync ? -36 : -32;
-            const scrollWaitMs = isFastForwardingResync ? 360 : 520;
+            const scrollDelta = isFastForwardingResync ? -34 : normalScrollDelta;
             await macClient.scroll(scrollDelta, 12);
             scrollCount++;
             job.stats.scrolls = scrollCount;
-            await sleep(scrollWaitMs);
+            waitRes = await waitForScrollArrival(job, params, rawNameSig, {
+              minSettleMs: isFastForwardingResync ? 900 : 1100,
+              maxWaitMs: isFastForwardingResync ? 1800 : 2400,
+              spinnerExtraMs: 3200,
+            });
           }
+          lastScrollWaitMs = waitRes.waitMs;
+          lastScrollSawSpinner = waitRes.sawSpinner;
+          if (waitRes.isEndBanner) lastScreenEndBanner = true;
           continue;
         }
 
@@ -1018,6 +1252,11 @@ function createMacAppRunner(macClient, opts = {}) {
     } finally {
       job.currentTarget = null;
       job.finishedAt = new Date().toISOString();
+      const summary = buildDebugSummary(job);
+      recordTrace(job, { event: 'job_end', status: job.status, stopReason: job.stopReason, stats: job.stats, summary }, null);
+      if (job.debugLogPath) {
+        pushLog(job, 'info', `[DEBUG·日志落盘] 本轮结构化调试日志已保存至：${job.debugLogPath}`);
+      }
     }
   }
 
@@ -1034,13 +1273,27 @@ function createMacAppRunner(macClient, opts = {}) {
       _frameSamples: 0,
       _frameTotalMs: 0,
       _backend: 'ax+sck',
+      debugLogPath: null,
+      _debug: {
+        rawRowsSeen: 0,
+        streamLen: 0,
+        overlapZeroGaps: 0,
+        topResets: 0,
+        spinnerHits: 0,
+        paginationWaits: 0,
+        maxPageLoadMs: 0,
+        endBannerSeen: false,
+        currentScrollDelta: -32,
+        anomalies: [],
+        tailTrace: [],
+      },
       finishedAt: null,
       stopRequested: false,
       stopReason: null,
       error: null,
       currentTarget: null,
       limits: {
-        maxInspect: Math.max(1, Math.min(1500, Number(params.maxInspect || 30))),
+        maxInspect: Math.max(1, Math.min(1500, Number(params.maxInspect || 200))),
         batchRemoveLimit: Math.max(1, Math.min(50, Number(params.batchRemoveLimit || 5))),
       },
       stats: {

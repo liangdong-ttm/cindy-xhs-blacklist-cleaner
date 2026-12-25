@@ -830,3 +830,87 @@ test('v1.9.0: single-pass precheck breaks 10-row Page 1 floor, handles duplicate
   assert.equal(removed.has('spoof'), false);
   assert.ok(del.stats.listedTotal <= 16);
 });
+
+test('v1.10.0: dynamic loading spinner extends wait without false END_OF_LIST, gap_new auto-shrinks stride, and JSONL debug trace is written', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xhs-dbg-test-'));
+  let phase = 0; // 0: screen1, 1: loading spinner (2 polls), 2: screen2 (jumped gap -> triggers GAP_DETECTED), 3: end banner
+  let spinnerPolls = 0;
+  const scrollDeltas = [];
+
+  const mockClient = {
+    async focus() { return { ok: true }; },
+    async cropLast() { return { ok: true, screenshotDataUrl: 'data:image/jpeg;base64,AA==' }; },
+    async inspect() {
+      if (phase === 0) {
+        return {
+          ok: true,
+          nodes: [
+            ax('AXHeading', '黑名单', 0.45, 0.07, 0.1, 0.02),
+            ax('AXStaticText', '用户A1', 0.08, 0.16, 0.2, 0.025),
+            ax('AXStaticText', '用户A2', 0.08, 0.24, 0.2, 0.025),
+          ],
+        };
+      }
+      if (phase === 1) {
+        spinnerPolls++;
+        if (spinnerPolls >= 2) {
+          phase = 2; // Server page finally arrives on 2nd spinner poll!
+        } else {
+          return {
+            ok: true,
+            nodes: [
+              ax('AXHeading', '黑名单', 0.45, 0.07, 0.1, 0.02),
+              ax('AXStaticText', '用户A1', 0.08, 0.16, 0.2, 0.025),
+              ax('AXStaticText', '用户A2', 0.08, 0.24, 0.2, 0.025),
+              ax('AXStaticText', '进行中', 0.45, 0.85, 0.1, 0.025),
+            ],
+          };
+        }
+      }
+      return {
+        ok: true,
+        nodes: [
+          ax('AXHeading', '黑名单', 0.45, 0.07, 0.1, 0.02),
+          ax('AXStaticText', '用户B1', 0.08, 0.16, 0.2, 0.025),
+          ax('AXStaticText', '用户已注销', 0.08, 0.24, 0.2, 0.025),
+          ax('AXStaticText', '没有更多了', 0.42, 0.88, 0.2, 0.025),
+        ],
+      };
+    },
+    async clickAbs() { return { ok: true }; },
+    async clickRel() { return { ok: true }; },
+    async scroll(delta) {
+      scrollDeltas.push(delta);
+      if (phase === 0) phase = 1;
+      return { ok: true };
+    },
+  };
+
+  try {
+    const runner = createMacAppRunner(mockClient, { sleep: async () => {}, debugLogDir: tmpDir });
+    const job = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', captureScreenshots: false });
+
+    assert.equal(job.status, 'completed');
+    assert.equal(job.stopReason, 'END_OF_LIST');
+    assert.equal(job.stats.listedTotal, 4);
+    assert.equal(job.stats.deactivated, 1);
+    assert.ok(job.debugSummary);
+    assert.ok(job.debugSummary.spinnerHits >= 1);
+    assert.equal(job.debugSummary.overlapZeroGaps, 1);
+    assert.equal(job.debugSummary.endBannerSeen, true);
+    assert.equal(job.debugSummary.currentScrollDelta, -28); // auto-shrunk from -32 to -28!
+    assert.ok(job.debugSummary.anomalies.some((a) => a.code === 'GAP_DETECTED'));
+    assert.ok(job.debugSummary.tailTrace.length >= 2);
+    assert.ok(job.debugLogPath && fs.existsSync(job.debugLogPath));
+    const lines = fs.readFileSync(job.debugLogPath, 'utf8').trim().split('\n');
+    assert.ok(lines.length >= 3);
+    assert.equal(JSON.parse(lines[0]).event, 'job_start');
+    assert.equal(JSON.parse(lines[lines.length - 1]).event, 'job_end');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

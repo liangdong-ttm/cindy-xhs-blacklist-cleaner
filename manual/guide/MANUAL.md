@@ -1,4 +1,4 @@
-# 小红书黑名单清理 · AI 操作手册（v1.9.0）
+# 小红书黑名单清理 · AI 操作手册（v1.10.0）
 
 本手册面向调用本插件的 **Cindy AI 助手**。请按以下简洁、零卡点的标准流程协助用户安全完成「预检查核对 → 分批解除已注销账号拉黑」，不要跳过安全护栏。
 
@@ -97,3 +97,17 @@
 | `SELECTED_TARGET_NOT_FOUND` | 定向删除全列表从头扫完后仍未找到剩余勾选目标（通常因列表变化或目标已提前移出），请重新运行一次预检查刷新清单与邻居锚点。 |
 | `ADB_NOT_FOUND` / `NO_DEVICE` | 告知 Android 当前为占位支持，优先建议改用 Mac 版小红书或 iPhone 镜像。 |
 | 其它卡死 / 点击偏移 / 找不到按钮 | 立即调用 `xhs_blacklist_collect_diagnostics`（或按 `/xhs-blacklist-report-issue` Skill），打包脱敏日志与红十字截图，引导用户核对隐私后提交到 `liangdong-ttm/cindy-xhs-blacklist-cleaner` Issues。 |
+
+---
+
+## 五、1500 人大名单排障与 Debug 日志用法（给本机 Cindy AI）
+
+- 每次执行 `xhs_blacklist_run_batch`（Mac 版）都会自动执行**动态分页智能等待**（普通下滑至少等待 1.1s，检测到「进行中 / 加载中」自动顺延等待最多 ~5.5s，避免慢分页提前结束），并在本机落盘一份逐屏结构化追踪日志（`debugLogPath`，JSONL 格式，位于临时目录 `cindy-xhs-blacklist-logs/`）。
+- 任务结束后，请优先查看返回的 **`debugSummary`**：
+  - `uniqueListed` vs `rawRowsSeen` vs `streamLen`：核对唯一去重总数是否合理（≤1500）。
+  - `overlapZeroGaps`：零重叠跳行告警次数（>0 时插件会自动调小步长；若偏高请向开发者反馈）。
+  - `spinnerHits` / `paginationWaits` / `maxPageLoadMs`：动态分页加载命中次数与最慢翻页耗时。
+  - `topResets`：返回黑名单时触发自动回顶对齐续扫的次数。
+  - `anomalies`：自动触发的异常告警（如 `GAP_DETECTED`、`COUNT_EXCEEDS_1500`）。
+  - `tailTrace`：最近 25 屏紧凑逐屏轨迹（可直接读取 `debugLogPath` 排查任意一屏）。
+- 如果发现异常或用户觉得人数/进度不对，直接调用 `xhs_blacklist_collect_diagnostics`，它会自动把 `debugSummary`、`tailTrace` 和脱敏控件树一并写入 Issue 模板。
