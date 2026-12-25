@@ -595,7 +595,7 @@
     let susp = 0;
     let active = 0;
     for (const it of reportItems) {
-      if (it.verdict === 'CONFIRMED_DEACTIVATED') deact++;
+      if (it.verdict === 'CONFIRMED_DEACTIVATED' || it.verdict === 'CANDIDATE_DEACTIVATED') deact++;
       else if (it.verdict === 'SUSPECTED_REVIEW') susp++;
       else if (it.verdict === 'ACTIVE') active++;
     }
@@ -629,7 +629,14 @@
       currentFilter === 'all'
         ? reportItems
         : currentFilter === 'actionable'
-        ? reportItems.filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED' || it.verdict === 'SUSPECTED_REVIEW')
+        ? reportItems.filter(
+            (it) =>
+              it.verdict === 'CONFIRMED_DEACTIVATED' ||
+              it.verdict === 'CANDIDATE_DEACTIVATED' ||
+              it.verdict === 'SUSPECTED_REVIEW'
+          )
+        : currentFilter === 'CONFIRMED_DEACTIVATED'
+        ? reportItems.filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED' || it.verdict === 'CANDIDATE_DEACTIVATED')
         : reportItems.filter((it) => it.verdict === currentFilter);
 
     if (filtered.length === 0) {
@@ -701,6 +708,7 @@
       const tag = document.createElement('span');
       const verdictMap = {
         CONFIRMED_DEACTIVATED: ['tag-deactivated', isEn ? 'Deactivated (2-Signal)' : '确认已注销（双信号）'],
+        CANDIDATE_DEACTIVATED: ['tag-deactivated', isEn ? 'Deactivated (2-Signal on Unblock)' : '疑似已注销（清理前自动双信号复核）'],
         SUSPECTED_REVIEW: ['tag-suspected', isEn ? 'Review Needed' : '单信号待核对'],
         ACTIVE: ['tag-active', isEn ? 'Active' : '活跃账号'],
       };
@@ -794,14 +802,18 @@
         : { ...item, proofShots: mergedProofs };
       map.set(item.rowKey, merged);
 
-      if ((jobMode === 'precheck' || jobMode === 'scan') && merged.verdict === 'CONFIRMED_DEACTIVATED' && merged.actionTaken !== 'unblocked') {
+      if (
+        (jobMode === 'precheck' || jobMode === 'scan') &&
+        (merged.verdict === 'CONFIRMED_DEACTIVATED' || merged.verdict === 'CANDIDATE_DEACTIVATED') &&
+        merged.actionTaken !== 'unblocked'
+      ) {
         selectedKeys.add(merged.rowKey);
       }
       if (merged.actionTaken === 'unblocked') {
         selectedKeys.delete(merged.rowKey);
       }
     }
-    const rank = { CONFIRMED_DEACTIVATED: 0, SUSPECTED_REVIEW: 1, LOAD_TIMEOUT: 2, ACTIVE: 3 };
+    const rank = { CONFIRMED_DEACTIVATED: 0, CANDIDATE_DEACTIVATED: 0.5, SUSPECTED_REVIEW: 1, LOAD_TIMEOUT: 2, ACTIVE: 3 };
     reportItems = Array.from(map.values()).sort((a, b) => {
       const ra = rank[a.verdict] ?? 4;
       const rb = rank[b.verdict] ?? 4;
@@ -908,6 +920,10 @@
   async function startScan() {
     const cfg = readFormConfig();
     await persistConfig();
+    // Fresh precheck starts with a clean report table so prior runs never inflate counts
+    reportItems = [];
+    selectedKeys.clear();
+    renderTable();
     try {
       const res = await rpc('blacklist/start', {
         ...cfg,
@@ -1146,7 +1162,11 @@ th{background:#f8fafc;font-size:13px}.stats{display:flex;gap:14px;flex-wrap:wrap
   $('btn-select-deactivated').addEventListener('click', () => {
     selectedKeys = new Set(
       reportItems
-        .filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED' && it.actionTaken !== 'unblocked')
+        .filter(
+          (it) =>
+            (it.verdict === 'CONFIRMED_DEACTIVATED' || it.verdict === 'CANDIDATE_DEACTIVATED') &&
+            it.actionTaken !== 'unblocked'
+        )
         .map((it) => it.rowKey)
     );
     renderTable();

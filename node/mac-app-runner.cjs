@@ -466,10 +466,14 @@ function createMacAppRunner(macClient, opts = {}) {
     const mode = rawMode === 'clean' || rawMode === 'delete_selected' ? rawMode : 'precheck';
     const isReadOnlyPrecheck = mode === 'precheck';
     const scanScope = params.scanScope === 'full' ? 'full' : 'fast_named';
+    // Mac Xiaohongshu resets the blacklist back to Page 1 (Row #1) on EVERY return from a profile!
+    // Therefore, fast_named precheck defaults to a SINGLE uninterrupted top-to-bottom list pass (0 profile clicks, 0 top-resets, O(N) speed),
+    // while strict dual-signal verification is STILL hard-enforced right before unblocking in delete_selected/clean!
+    const listOnlyPrecheck = isReadOnlyPrecheck && scanScope === 'fast_named' && params.verifyProfilesInPrecheck !== true;
     const captureScreenshots = params.captureScreenshots !== false;
     const maxInspect = Math.max(1, Math.min(1500, Number(params.maxInspect || 200)));
     const batchRemoveLimit = Math.max(1, Math.min(50, Number(params.batchRemoveLimit || 5)));
-    const maxScrolls = Math.max(1, Math.min(500, Number(params.maxScrolls || 360)));
+    const maxScrolls = Math.max(1, Math.min(600, Number(params.maxScrolls || 420)));
     const targetTimeoutMs = Math.max(5000, Math.min(120000, Number(params.targetTimeoutMs || 25000)));
     const minDelayMs = Math.max(400, Number(params.minDelayMs || 1500));
     const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs || 3000));
@@ -492,6 +496,7 @@ function createMacAppRunner(macClient, opts = {}) {
     let prevScrollSig = '';
     let lastLoggedPageSig = '';
     let loggedFastForwardOnCurrentReset = false;
+    let emptyLoadingRetries = 0;
     let orderCounter = 0;
     let didRewindToTop = false;
     const initialSelectedCount = remainingKeys.size;
@@ -499,10 +504,12 @@ function createMacAppRunner(macClient, opts = {}) {
     pushLog(
       job,
       'info',
-      isReadOnlyPrecheck
+      listOnlyPrecheck
+        ? `[Mac 版小红书 · 单趟零回顶预检查（只读零删除）] 一趟扫完黑名单全部条目并提取「用户已注销」候选与位置锚点（清理前自动双信号复核）`
+        : isReadOnlyPrecheck
         ? `[Mac 版小红书 · 预检查模式（只读零删除）] 开始提取黑名单数据与已注销核对清单（范围：${scanScope === 'fast_named' ? '极速精准' : '全量核验'}，上限 ${maxInspect} 人）`
         : mode === 'delete_selected'
-        ? `[Mac 版小红书 · 清理模式] 开始精准定位并解除勾选的 ${initialSelectedCount} 个已注销账号拉黑（本批上限 ${batchRemoveLimit} 人）`
+        ? `[Mac 版小红书 · 清理模式] 开始精准定位并解除勾选的 ${initialSelectedCount} 个已注销账号拉黑（本批上限 ${batchRemoveLimit} 人，解除前硬校验双信号）`
         : `[Mac 版小红书 · 边查边清] 开始核验并清理已注销账号（本批上限 ${batchRemoveLimit} 人）`
     );
 
@@ -558,6 +565,13 @@ function createMacAppRunner(macClient, opts = {}) {
         }
 
         if (rawListInfo.isEmptyList || rawListInfo.rows.length === 0) {
+          // After returning from a profile, Mac Xiaohongshu briefly shows an empty "黑名单" + "进行中" spinner
+          // for 300-1500ms while re-fetching Page 1 from server — wait up to 5 retries before treating as empty!
+          if (!rawListInfo.isEmptyList && emptyLoadingRetries < 5) {
+            emptyLoadingRetries++;
+            await sleep(500);
+            continue;
+          }
           if (mode === 'delete_selected' && remainingKeys.size > 0) {
             job.status = 'stopped';
             job.stopReason = 'SELECTED_TARGET_NOT_FOUND';
@@ -569,6 +583,7 @@ function createMacAppRunner(macClient, opts = {}) {
           }
           break;
         }
+        emptyLoadingRetries = 0;
 
         // Stitch current screen into rolling global list so duplicate "用户已注销" rows across screens keep distinct context-anchored rowKeys,
         // and returning to top after a profile view / unblock re-syncs without double-counting or false END_OF_LIST!
@@ -648,6 +663,40 @@ function createMacAppRunner(macClient, opts = {}) {
             continue;
           }
 
+          // Single-pass zero-reset precheck: collect every "用户已注销" row with list screenshot + neighbor anchor WITHOUT clicking into profile
+          // (avoids Mac Xiaohongshu's forced jump-back-to-Row-#1 reload on every Back!). Dual-signal is strictly verified before unblocking!
+          if (listOnlyPrecheck && row.listLooksDeactivated) {
+            visitedInRun.add(row.rowKey);
+            uniqueListedKeys.add(row.rowKey);
+            job.stats.listedTotal = uniqueListedKeys.size;
+            job.stats.deactivated++;
+            let listRowShot = null;
+            if (captureScreenshots) {
+              listRowShot = await grabShot({ cropRel: row.cropRel, maxWidth: 380, quality: 0.68 });
+            }
+            job.items.push({
+              orderIndex: orderCounter++,
+              rowKey: row.rowKey,
+              displayName: row.displayName,
+              anchor: row.anchor,
+              locationHint: row.locationHint,
+              listLooksDeactivated: true,
+              verdict: 'CANDIDATE_DEACTIVATED',
+              reason: 'list_deactivated_single_pass_pending_dual_check_on_unblock',
+              signals: { matchedNameText: row.displayName },
+              listScreenshot: listRowShot,
+              profileScreenshot: null,
+              proofShots: [],
+              actionTaken: 'pending_review',
+            });
+            pushLog(
+              job,
+              'success',
+              `[预检查·单趟零回顶] 发现疑似已注销：「${row.displayName}」（${row.locationHint || ''}）— 未删除，解除前将自动进详情页双信号复核`
+            );
+            continue;
+          }
+
           if (skipCachedActive && seenActiveKeys.has(row.rowKey)) {
             visitedInRun.add(row.rowKey);
             uniqueListedKeys.add(row.rowKey);
@@ -666,7 +715,9 @@ function createMacAppRunner(macClient, opts = {}) {
           else consecutiveSameScreen = 0;
           prevScrollSig = sig;
 
-          if (consecutiveSameScreen >= 2 || scrollCount >= maxScrolls) {
+          // Require 3 unchanged screens (1 normal scroll + 2 strong pagination pull-ups) before declaring TRUE END_OF_LIST,
+          // because Mac Xiaohongshu loads only 10 rows on Page 1 and requires a strong pull-up to trigger server pagination!
+          if (consecutiveSameScreen >= 3 || scrollCount >= maxScrolls) {
             // In delete_selected mode, if we started mid-list / at bottom after precheck and haven't searched from the very top yet, rewind to top once!
             if (mode === 'delete_selected' && remainingKeys.size > 0 && !didRewindToTop && scrollCount < maxScrolls) {
               didRewindToTop = true;
@@ -694,17 +745,34 @@ function createMacAppRunner(macClient, opts = {}) {
 
             job.status = 'completed';
             job.stopReason = scrollCount >= maxScrolls ? 'MAX_SCROLLS_REACHED' : 'END_OF_LIST';
-            pushLog(job, 'info', `已扫描至黑名单底部（共去重浏览 ${job.stats.listedTotal} 条，确认已注销 ${job.stats.deactivated} 人）`);
+            pushLog(job, 'info', `已扫描至黑名单底部（共去重浏览 ${job.stats.listedTotal} 条，发现已注销 ${job.stats.deactivated} 人）`);
             break;
           }
 
-          // Faster scroll stride while fast-forwarding through already-visited rows after a top-refresh reset
-          const scrollDelta = isFastForwardingResync ? -58 : -38;
-          const scrollWaitMs = isFastForwardingResync ? 240 : 420;
-          await macClient.scroll(scrollDelta, 12);
-          scrollCount++;
-          job.stats.scrolls = scrollCount;
-          await sleep(scrollWaitMs);
+          // Adaptive scroll:
+          // - Normal/fast-forward scroll uses overlap-preserving stride (-32 / -36) so we NEVER skip screens.
+          // - Only when a scroll leaves the screen unchanged (e.g. Page 1 10-row floor or server pagination pause),
+          //   escalate to strong pull-up (-68 x 20) on retry #1 and double pull-up (-68 x 20 x 2) on retry #2!
+          if (consecutiveSameScreen === 1) {
+            await macClient.scroll(-68, 20);
+            scrollCount++;
+            job.stats.scrolls = scrollCount;
+            await sleep(850);
+          } else if (consecutiveSameScreen >= 2) {
+            await macClient.scroll(-68, 20);
+            await sleep(260);
+            await macClient.scroll(-68, 20);
+            scrollCount++;
+            job.stats.scrolls = scrollCount;
+            await sleep(1050);
+          } else {
+            const scrollDelta = isFastForwardingResync ? -36 : -32;
+            const scrollWaitMs = isFastForwardingResync ? 360 : 520;
+            await macClient.scroll(scrollDelta, 12);
+            scrollCount++;
+            job.stats.scrolls = scrollCount;
+            await sleep(scrollWaitMs);
+          }
           continue;
         }
 
@@ -889,9 +957,10 @@ function createMacAppRunner(macClient, opts = {}) {
 
         if (profile.verdict === 'SUSPECTED_REVIEW') {
           job.stats.suspected++;
+          if (matchedTargetKey) remainingKeys.delete(matchedTargetKey);
           job.items.push({
             orderIndex: orderCounter++,
-            rowKey: nextRow.rowKey,
+            rowKey: matchedTargetKey || nextRow.rowKey,
             displayName: nextRow.displayName,
             anchor: nextRow.anchor,
             locationHint: nextRow.locationHint,
@@ -904,19 +973,22 @@ function createMacAppRunner(macClient, opts = {}) {
             proofShots,
             actionTaken: 'needs_review',
           });
-          pushLog(job, 'warn', `[预检查] 单信号待人工核对（未删）：「${nextRow.displayName}」(${profile.reason})`);
+          pushLog(job, 'warn', `单信号待人工核对（已保护未删）：「${nextRow.displayName}」(${profile.reason})`);
           await clickBack(profile.backButton);
           await sleep(360);
           continue;
         }
 
         job.stats.active++;
+        if (matchedTargetKey) remainingKeys.delete(matchedTargetKey);
         seenActiveKeys.add(nextRow.rowKey);
         job.newActiveKeys.push(nextRow.rowKey);
         job.items.push({
           orderIndex: orderCounter++,
-          rowKey: nextRow.rowKey,
+          rowKey: matchedTargetKey || nextRow.rowKey,
           displayName: nextRow.displayName,
+          anchor: nextRow.anchor,
+          locationHint: nextRow.locationHint,
           listLooksDeactivated: nextRow.listLooksDeactivated,
           verdict: 'ACTIVE',
           reason: profile.reason,
@@ -926,6 +998,9 @@ function createMacAppRunner(macClient, opts = {}) {
           proofShots,
           actionTaken: 'kept',
         });
+        if (profile.reason === 'spoofed_name_blocked_by_real_red_id') {
+          pushLog(job, 'warn', `已拦截改名伪装账号「${nextRow.displayName}」（检测到真实小红书号 ${profile.signals?.redIdValue || ''}），保留未删`);
+        }
         await clickBack(profile.backButton);
         await sleep(320);
       }

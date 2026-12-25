@@ -147,8 +147,10 @@ function createRollingBlacklistTracker() {
    */
   function findEarlierWindowStart(rows) {
     if (stream.length === 0 || rows.length === 0) return -1;
-    // 1) Exact contiguous match of rows (length >= min(rows.length, 2)) anywhere earlier in stream
+    // 1) Longest exact contiguous match of rows (length >= min(rows.length, 2)) anywhere earlier in stream
     const minMatch = Math.min(rows.length, 2);
+    let bestStart = -1;
+    let bestLen = 0;
     for (let start = 0; start <= stream.length - minMatch; start++) {
       let matched = 0;
       const limit = Math.min(rows.length, stream.length - start);
@@ -156,27 +158,32 @@ function createRollingBlacklistTracker() {
         if (stream[start + i].displayName === rows[i].displayName) matched++;
         else break;
       }
-      if (matched >= minMatch && (matched === rows.length || start + matched < stream.length)) {
-        return start;
+      if (matched >= minMatch && matched > bestLen) {
+        bestLen = matched;
+        bestStart = start;
       }
     }
+    if (bestStart >= 0) return bestStart;
+
     // 2) Tolerant match when 1 row was deleted inside the earlier window:
     //    >= 2 distinct normal (non-deactivated) rows appear in ascending order within a small window in stream.
-    const normalPairs = [];
-    for (let i = 0; i < rows.length; i++) {
+    for (let i = 0; i < rows.length - 1; i++) {
       if (rows[i].listLooksDeactivated) continue;
-      const idx = stream.findIndex((s) => !s.listLooksDeactivated && s.displayName === rows[i].displayName);
-      if (idx >= 0) normalPairs.push({ rowIdx: i, streamIdx: idx });
-    }
-    if (normalPairs.length >= 2) {
-      const first = normalPairs[0];
-      const second = normalPairs[1];
-      const rowGap = second.rowIdx - first.rowIdx;
-      const streamGap = second.streamIdx - first.streamIdx;
-      if (streamGap >= rowGap && streamGap <= rowGap + 2) {
-        return Math.max(0, first.streamIdx - first.rowIdx);
+      for (let sIdx = 0; sIdx < stream.length; sIdx++) {
+        if (stream[sIdx].listLooksDeactivated || stream[sIdx].displayName !== rows[i].displayName) continue;
+        // Check if another normal row within next 4 rows matches within next 6 stream entries
+        for (let j = i + 1; j < Math.min(rows.length, i + 5); j++) {
+          if (rows[j].listLooksDeactivated) continue;
+          const rowGap = j - i;
+          for (let sIdx2 = sIdx + rowGap; sIdx2 <= Math.min(stream.length - 1, sIdx + rowGap + 2); sIdx2++) {
+            if (!stream[sIdx2].listLooksDeactivated && stream[sIdx2].displayName === rows[j].displayName) {
+              return Math.max(0, sIdx - i);
+            }
+          }
+        }
       }
     }
+
     // 3) Single-row top screen matching stream[0]
     if (rows.length === 1 && stream[0].displayName === rows[0].displayName) {
       return 0;
@@ -185,6 +192,9 @@ function createRollingBlacklistTracker() {
   }
 
   function appendNewRow(row, rows, rowIdx) {
+    // Key depends STRICTLY on immediate local neighbor context (never global stream repetition count!).
+    // This makes rowKey 100% IDEMPOTENT across top-resets and scroll gaps — mathematically preventing
+    // 1,500-row lists from ever exploding to 3,000 / 9,000!
     let prevAnchor = '^TOP';
     let slotOffset = 0;
     for (let j = stream.length - 1; j >= 0; j--) {
@@ -197,12 +207,11 @@ function createRollingBlacklistTracker() {
         slotOffset++;
       }
     }
-    if (!row.listLooksDeactivated) {
-      let sameCount = 0;
-      for (let j = 0; j < stream.length; j++) {
-        if (stream[j].displayName === row.displayName) sameCount++;
-      }
-      slotOffset = sameCount;
+    if (!row.listLooksDeactivated && stream.length > 0 && stream[stream.length - 1].displayName === row.displayName) {
+      // Only offset back-to-back identical active names right next to each other
+      let run = 0;
+      for (let j = stream.length - 1; j >= 0 && stream[j].displayName === row.displayName; j--) run++;
+      slotOffset = run;
     }
 
     let nextAnchor = '';
@@ -235,9 +244,9 @@ function createRollingBlacklistTracker() {
     const rows = Array.isArray(rawRows) ? rawRows : [];
     lastResynced = false;
 
-    // 1) Normal downward scroll overlap with the tail of `stream`
+    // 1) Strong normal downward scroll overlap (k >= 2, or k === 1 on a 1-row screen)
     const tailOverlap = findTailOverlap(rows);
-    if (tailOverlap > 0) {
+    if (tailOverlap >= 2 || (tailOverlap === 1 && rows.length === 1)) {
       const out = [];
       for (let i = 0; i < tailOverlap; i++) {
         const existing = stream[stream.length - tailOverlap + i];
@@ -254,7 +263,7 @@ function createRollingBlacklistTracker() {
       return out;
     }
 
-    // 2) Top-refresh / jump-back detection: align against earlier part of `stream` WITHOUT double-counting!
+    // 2) Top-refresh / jump-back detection BEFORE accepting weak k=1 tail overlap!
     const earlierStart = findEarlierWindowStart(rows);
     if (earlierStart >= 0) {
       lastResynced = earlierStart + rows.length < stream.length;
@@ -262,7 +271,6 @@ function createRollingBlacklistTracker() {
       let cursor = earlierStart;
       for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
-        // Look ahead up to 2 slots in stream in case an item was just deleted inside this window
         let matchedIdx = -1;
         for (let probe = cursor; probe < Math.min(stream.length, cursor + 3); probe++) {
           if (stream[probe].displayName === row.displayName) {
@@ -283,7 +291,6 @@ function createRollingBlacklistTracker() {
           out.push(appendNewRow(row, rows, i));
           cursor = stream.length;
         } else {
-          // Unexpected newly inserted row in middle of earlier screen -> key by immediate local neighbor
           const prevNormal = out.slice().reverse().find((r) => !r.listLooksDeactivated)?.displayName || '^TOP';
           const rowKey = contextRowKey(prevNormal, row.displayName, 0);
           out.push({
@@ -297,7 +304,23 @@ function createRollingBlacklistTracker() {
       return out;
     }
 
-    // 3) First screen or fast-scroll gap beyond previous tail
+    // 2b) Fallback to weak k=1 tail overlap ONLY when no earlier window matched
+    if (tailOverlap === 1) {
+      const out = [];
+      const existing = stream[stream.length - 1];
+      out.push({
+        ...rows[0],
+        rowKey: existing.rowKey,
+        anchor: existing.anchor,
+        locationHint: existing.locationHint,
+      });
+      for (let i = 1; i < rows.length; i++) {
+        out.push(appendNewRow(rows[i], rows, i));
+      }
+      return out;
+    }
+
+    // 3) First screen or scroll gap beyond previous tail
     const out = [];
     for (let i = 0; i < rows.length; i++) {
       out.push(appendNewRow(rows[i], rows, i));
@@ -360,8 +383,9 @@ function parseMacBlacklistRows(nodes, options = {}) {
       /^(黑名单|黑名单管理|已拉黑|Blacklist)$/i.test(nodeText(n))
   );
   const isEmptyList = all.some((n) => /(暂无黑名单|还没有拉黑|黑名单为空|No blocked)/i.test(nodeText(n)));
+  const isLoading = all.some((n) => /^(进行中|加载中|正在加载|努力加载中|In progress|Loading)\.{0,3}$/i.test(nodeText(n)));
   if (!header) {
-    return { isBlacklistPage: false, hasBlacklistHeader: false, isEmptyList, rows: [] };
+    return { isBlacklistPage: false, hasBlacklistHeader: false, isEmptyList, isLoading, rows: [] };
   }
 
   const headerBottom = Math.max(0.08, Number(header.relBottom || 0.10));
@@ -370,7 +394,8 @@ function parseMacBlacklistRows(nodes, options = {}) {
       if (n.role !== 'AXStaticText' && n.role !== 'AXButton' && n.role !== 'AXGenericElement') return false;
       const t = nodeText(n);
       if (!t) return false;
-      if (/^(小红书|黑名单|黑名单管理|navi back|返回|暂无黑名单|还没有拉黑)$/i.test(t)) return false;
+      // Ignore header, empty placeholders, iOS UIActivityIndicatorView ("进行中"), and footer end-of-list banners
+      if (/^(小红书|黑名单|黑名单管理|navi back|返回|暂无黑名单|还没有拉黑|黑名单为空|进行中|加载中|正在加载|努力加载中|In progress|Loading|没有更多了|已经到底了|已加载全部|到底了|- THE END -)\.{0,3}$/i.test(t)) return false;
       if (n.relTop <= headerBottom + 0.005 || n.relCy >= 0.985) return false;
       // Ignore macOS traffic-light titlebar text
       if (n.relTop < 0.045) return false;
@@ -437,7 +462,8 @@ function parseMacBlacklistRows(nodes, options = {}) {
   return {
     isBlacklistPage: true,
     hasBlacklistHeader: true,
-    isEmptyList: isEmptyList || rows.length === 0,
+    isEmptyList,
+    isLoading,
     backButton: findBackButton(all),
     rows,
   };

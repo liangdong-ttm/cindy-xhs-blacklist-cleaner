@@ -160,7 +160,7 @@ test('createMacAppRunner precheck mode strictly extracts deactivated data with Z
   );
 
   const runner = createMacAppRunner(mockClient, { sleep: async () => {} });
-  const job = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', maxInspect: 10 });
+  const job = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', maxInspect: 10, verifyProfilesInPrecheck: true });
   assert.equal(job.status, 'completed');
   assert.equal(job.readOnlyPrecheck, true);
   assert.equal(job.stats.deactivated, 1);
@@ -368,12 +368,12 @@ test('Issue #2 + Comment: cross-screen duplicate 用户已注销 get distinct co
 
   const runner = createMacAppRunner(mockClient, { sleep: async () => {}, rng: () => 0.1 });
 
-  // 1) Precheck across all screens -> must find 3 DISTINCT rowKeys for d1, d2, d3
+  // 1) Precheck across all screens -> must find 3 DISTINCT rowKeys for d1, d2, d3 (single-pass zero-reset!)
   const preJob = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', maxInspect: 20 });
   assert.equal(preJob.status, 'completed');
   assert.equal(preJob.stats.deactivated, 3);
   assert.equal(preJob.stats.unblocked, 0);
-  const deactItems = preJob.items.filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED');
+  const deactItems = preJob.items.filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED' || it.verdict === 'CANDIDATE_DEACTIVATED');
   assert.equal(deactItems.length, 3);
   const uniqueKeys = new Set(deactItems.map((it) => it.rowKey));
   assert.equal(uniqueKeys.size, 3);
@@ -633,9 +633,9 @@ test('v1.8.0: forced top-reset on EVERY return from profile/unblock NEVER loops 
 
   const runner = createMacAppRunner(mockClient, { sleep: async () => {}, rng: () => 0.2 });
 
-  // 1) Precheck under forced top-reset after EVERY profile view:
+  // 1) Precheck WITH verifyProfilesInPrecheck: true under forced top-reset after EVERY profile view:
   //    Must find ALL 3 deactivated accounts, NEVER stop early, NEVER double-count (listedTotal === 12 exactly!)
-  const preJob = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', maxInspect: 50, captureScreenshots: false });
+  const preJob = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', maxInspect: 50, verifyProfilesInPrecheck: true, captureScreenshots: false });
   assert.equal(preJob.status, 'completed');
   assert.equal(preJob.stopReason, 'END_OF_LIST');
   assert.equal(preJob.stats.listedTotal, 12);
@@ -662,4 +662,171 @@ test('v1.8.0: forced top-reset on EVERY return from profile/unblock NEVER loops 
   assert.equal(removed.has('d1'), false);
   assert.equal(removed.has('d2'), true);
   assert.equal(removed.has('d3'), true);
+});
+
+test('v1.9.0: single-pass precheck breaks 10-row Page 1 floor, handles duplicate active names, never clicks profiles, and delete_selected blocks spoofed 用户已注销', async () => {
+  // Real-world Mac Xiaohongshu simulation:
+  // - Initial page only loads 10 rows; normal scroll(-32) cannot break Page 1 floor; strong pull-up(-68) unlocks remaining rows!
+  // - Contains duplicate active nickname "狮子座杨桑", 2 consecutive real "用户已注销", and 1 SPOOFED "用户已注销" with real Red ID!
+  const fullData = [
+    { id: '1', name: '用户01', deactivated: false },
+    { id: '2', name: '狮子座杨桑', deactivated: false },
+    { id: '3', name: '用户03', deactivated: false },
+    { id: '4', name: '用户04', deactivated: false },
+    { id: '5', name: '狮子座杨桑', deactivated: false },
+    { id: '6', name: '用户06', deactivated: false },
+    { id: '7', name: '用户07', deactivated: false },
+    { id: '8', name: '用户08', deactivated: false },
+    { id: '9', name: '用户09', deactivated: false },
+    { id: '10', name: '用户10', deactivated: false },
+    { id: '11', name: 'SeraphWings', deactivated: false },
+    { id: 'd1', name: '用户已注销', deactivated: true },
+    { id: 'd2', name: '用户已注销', deactivated: true },
+    { id: '14', name: '明日精选', deactivated: false },
+    { id: 'spoof', name: '用户已注销', deactivated: false, redId: '99887766' },
+    { id: '16', name: '结尾用户', deactivated: false },
+  ];
+
+  const removed = new Set();
+  let page2Loaded = false;
+  let viewportStart = 0;
+  let screen = 'blacklist';
+  let activeUser = null;
+  let switchOn = true;
+  let profileClicks = 0;
+
+  function visible() {
+    const alive = fullData.filter((u) => !removed.has(u.id));
+    if (!page2Loaded) return alive.slice(0, 10);
+    const pageSize = 10;
+    const maxStart = Math.max(0, alive.length - pageSize);
+    viewportStart = Math.max(0, Math.min(viewportStart, maxStart));
+    return alive.slice(viewportStart, viewportStart + pageSize);
+  }
+
+  const mockClient = {
+    async focus() { return { ok: true }; },
+    async cropLast() { return { ok: true, screenshotDataUrl: 'data:image/jpeg;base64,AA==' }; },
+    async inspect() {
+      if (screen === 'blacklist') {
+        const rows = visible();
+        return {
+          ok: true,
+          nodes: [
+            ax('AXButton', 'navi back', 0.02, 0.06, 0.05, 0.04),
+            ax('AXHeading', '黑名单', 0.45, 0.07, 0.1, 0.02),
+            ...rows.map((u, i) => ax('AXStaticText', u.name, 0.08, 0.14 + i * 0.07, 0.25, 0.025)),
+          ],
+        };
+      }
+      if (screen === 'profile') {
+        return {
+          ok: true,
+          nodes: [
+            ax('AXButton', '返回', 0.02, 0.06, 0.04, 0.03),
+            ax('AXButton', activeUser.name, 0.12, 0.14, 0.15, 0.03),
+            ax('AXGenericElement', activeUser.deactivated ? '小红书号：(null)' : `小红书号：${activeUser.redId || '123456'}`, 0.12, 0.18, 0.25, 0.02),
+            ax('AXButton', '私信', 0.90, 0.24, 0.06, 0.03),
+          ],
+        };
+      }
+      if (screen === 'chat') {
+        return {
+          ok: true,
+          nodes: [
+            ax('AXButton', 'navi back', 0.02, 0.06, 0.04, 0.03),
+            ax('AXButton', 'icon message more', 0.92, 0.06, 0.05, 0.04),
+            ax('AXStaticText', '只能发送1条消息', 0.05, 0.12, 0.8, 0.03),
+          ],
+        };
+      }
+      return {
+        ok: true,
+        nodes: [
+          ax('AXButton', 'navi back', 0.02, 0.06, 0.04, 0.03),
+          ax('AXStaticText', '加入黑名单', 0.05, 0.30, 0.6, 0.04),
+          ax('AXCheckBox', '加入黑名单', 0.92, 0.31, 0.04, 0.02, switchOn ? '1' : '0'),
+          ax('AXStaticText', '清空聊天记录', 0.05, 0.42, 0.6, 0.04),
+        ],
+      };
+    },
+    async clickAbs(x, y) {
+      if (screen === 'blacklist') {
+        const relY = (y - 200) / 800;
+        const rows = visible();
+        const idx = rows.findIndex((_, i) => Math.abs(relY - (0.14 + i * 0.07 + 0.0125)) < 0.035);
+        if (idx >= 0) {
+          profileClicks++;
+          activeUser = rows[idx];
+          switchOn = true;
+          screen = 'profile';
+        }
+      } else if (screen === 'profile') {
+        if (x < 1080) {
+          // Force full Mac Xiaohongshu Page 1 reset!
+          screen = 'blacklist';
+          page2Loaded = false;
+          viewportStart = 0;
+        } else {
+          screen = 'chat';
+        }
+      } else if (screen === 'chat') {
+        if (x < 1080) screen = 'profile';
+        else screen = 'chat_settings';
+      } else if (screen === 'chat_settings') {
+        if (x < 1080) screen = 'chat';
+        else {
+          switchOn = false;
+          removed.add(activeUser.id);
+        }
+      }
+      return { ok: true };
+    },
+    async clickRel() { return { ok: true }; },
+    async scroll(delta) {
+      if (!page2Loaded) {
+        if (delta <= -60) {
+          page2Loaded = true;
+          viewportStart = 4;
+        }
+        return { ok: true };
+      }
+      if (delta < 0) viewportStart += 5;
+      else viewportStart = Math.max(0, viewportStart - 6);
+      return { ok: true };
+    },
+  };
+
+  const runner = createMacAppRunner(mockClient, { sleep: async () => {}, rng: () => 0.1 });
+
+  // 1) Default single-pass precheck: 0 profile clicks, breaks 10-row Page 1 floor, exact 16 unique rows, 3 distinct candidates!
+  const pre = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', captureScreenshots: false });
+  assert.equal(pre.status, 'completed');
+  assert.equal(pre.stopReason, 'END_OF_LIST');
+  assert.equal(profileClicks, 0);
+  assert.equal(pre.stats.listedTotal, 16);
+  assert.equal(pre.stats.deactivated, 3);
+  const cands = pre.items.filter((i) => i.verdict === 'CANDIDATE_DEACTIVATED');
+  assert.equal(cands.length, 3);
+  assert.equal(new Set(cands.map((i) => i.rowKey)).size, 3);
+
+  // 2) Select BOTH real d1 AND spoofed "用户已注销" (with Page 1 reset on every Back!):
+  //    d1 MUST be unblocked, spoof MUST be blocked as ACTIVE (never unblocked!), listedTotal MUST stay <= 16!
+  const del = await runner.runBatchSync({
+    mode: 'delete_selected',
+    selectedRowKeys: [cands[0].rowKey, cands[2].rowKey],
+    selectedItems: [
+      { rowKey: cands[0].rowKey, displayName: cands[0].displayName, anchor: cands[0].anchor },
+      { rowKey: cands[2].rowKey, displayName: cands[2].displayName, anchor: cands[2].anchor },
+    ],
+    batchRemoveLimit: 5,
+    captureScreenshots: false,
+  });
+  assert.equal(del.status, 'completed');
+  assert.equal(del.stopReason, 'ALL_SELECTED_DELETED');
+  assert.equal(del.stats.unblocked, 1);
+  assert.equal(removed.has('d1'), true);
+  assert.equal(removed.has('d2'), false);
+  assert.equal(removed.has('spoof'), false);
+  assert.ok(del.stats.listedTotal <= 16);
 });

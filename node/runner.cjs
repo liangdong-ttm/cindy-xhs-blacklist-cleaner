@@ -40,6 +40,7 @@ function buildScreenSignature(rows) {
 
 const VERDICT_SORT_RANK = {
   CONFIRMED_DEACTIVATED: 0,
+  CANDIDATE_DEACTIVATED: 0.5,
   SUSPECTED_REVIEW: 1,
   LOAD_TIMEOUT: 2,
   ACTIVE: 3,
