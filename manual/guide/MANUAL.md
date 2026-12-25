@@ -1,4 +1,4 @@
-# 小红书黑名单清理 · AI 操作手册（v1.6.0）
+# 小红书黑名单清理 · AI 操作手册（v1.7.0）
 
 本手册面向调用本插件的 **Cindy AI 助手**。请按以下简洁、零卡点的标准流程协助用户安全完成「预检查核对 → 分批解除已注销账号拉黑」，不要跳过安全护栏。
 
@@ -46,7 +46,7 @@
 调用 `xhs_blacklist_inspect_screen({ driver: "auto" })`：
 - 若 `detectedPage === "blacklist_list"`：已在黑名单页，可直接进入第 3 步。
 - 若不在黑名单页（例如在「首页 / 我 / 设置 / 隐私设置」）：
-  - **好消息**：`mac_app` 与 `iphone_mirror` 均内置**全页面自动寻路**（自动沿 `首页 → 我 → ☰ → 设置 → 隐私设置 → 黑名单` 找回），直接跑第 3 步即可；如果处于登录页或陌生 App，请让用户先登录小红书。
+  - **好消息**：`mac_app` 与 `iphone_mirror` 均内置**全页面自动寻路**（Mac 版自动识别底部「标签页栏」切到「我」后直点「设置 → 隐私设置 → 黑名单」，iPhone 镜像沿 `我 → ☰ → 设置 → 隐私设置 → 黑名单`），直接跑第 3 步即可；如果处于登录页或陌生 App，请让用户先登录小红书。
 - 若 `detectedPage === "mirror_paused"`：提醒用户点亮 iPhone 镜像并点「继续」。
 
 ### 第 3 步：运行「预检查模式（只读零删除）」（核心必跑）
@@ -90,5 +90,6 @@
 | `MIRROR_PAUSED` / `MIRROR_ASLEEP` | iPhone 镜像闲置息屏或断开，请点亮窗口并点「继续」后重跑（自动断点续跑）。 |
 | `RISK_CONTROL_DETECTED` | **立即停止**，告知触发小红书滑块/频控提示，请用户手动处理并休息后再调小单批上限继续。 |
 | `SUSPECTED_REVIEW` | 仅命中单信号（防改名伪装误删），绝不自动移除，请用户在控制台查看截图后人工决定。 |
+| `SELECTED_TARGET_NOT_FOUND` | 定向删除全列表从头扫完后仍未找到剩余勾选目标（通常因列表变化或目标已提前移出），请重新运行一次预检查刷新清单与邻居锚点。 |
 | `ADB_NOT_FOUND` / `NO_DEVICE` | 告知 Android 当前为占位支持，优先建议改用 Mac 版小红书或 iPhone 镜像。 |
 | 其它卡死 / 点击偏移 / 找不到按钮 | 立即调用 `xhs_blacklist_collect_diagnostics`（或按 `/xhs-blacklist-report-issue` Skill），打包脱敏日志与红十字截图，引导用户核对隐私后提交到 `liangdong-ttm/cindy-xhs-blacklist-cleaner` Issues。 |

@@ -1,5 +1,6 @@
 'use strict';
 
+const { createRollingBlacklistTracker } = require('./mac-app.cjs');
 const {
   detectMirrorRisk,
   detectMirrorPaused,
@@ -92,8 +93,8 @@ function createMirrorRunner(mirrorClient, options = {}) {
     };
     job.liveFrame = entry;
     job.auditFrames.push(entry);
-    if (job.auditFrames.length > 140) {
-      job.auditFrames.splice(0, job.auditFrames.length - 140);
+    if (job.auditFrames.length > 80) {
+      job.auditFrames.splice(0, job.auditFrames.length - 80);
     }
     if (Array.isArray(targetProofList)) {
       targetProofList.push({
@@ -515,16 +516,24 @@ function createMirrorRunner(mirrorClient, options = {}) {
     const captureScreenshots = params.captureScreenshots !== false;
     const maxInspect = Math.max(1, Math.min(1500, Number(params.maxInspect || 30)));
     const batchRemoveLimit = Math.max(1, Math.min(50, Number(params.batchRemoveLimit || 5)));
-    const maxScrolls = Math.max(1, Math.min(400, Number(params.maxScrolls || 220)));
+    const maxScrolls = Math.max(1, Math.min(500, Number(params.maxScrolls || 360)));
     const minDelayMs = Math.max(500, Number(params.minDelayMs || 1500));
     const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs || 3000));
     const skipCachedActive = params.skipCachedActive !== false;
     const allowUnblockActive = Boolean(params.allowUnblockActive);
 
-    const selectedKeys = new Set(Array.isArray(params.selectedRowKeys) ? params.selectedRowKeys : []);
-    const selectedNames = new Set(Array.isArray(params.selectedDisplayNames) ? params.selectedDisplayNames : []);
+    const remainingKeys = new Set(Array.isArray(params.selectedRowKeys) ? params.selectedRowKeys : []);
+    const selectedItemMap = new Map(
+      (Array.isArray(params.selectedItems) ? params.selectedItems : [])
+        .filter((it) => it && it.rowKey)
+        .map((it) => [it.rowKey, it])
+    );
+    const removedAnchorGroups = new Set();
     const seenActiveKeys = new Set(Array.isArray(params.cachedActiveKeys) ? params.cachedActiveKeys : []);
     const visitedInRun = new Set();
+    const tracker = createRollingBlacklistTracker();
+    const initialSelectedCount = remainingKeys.size;
+    let didRewindToTop = false;
 
     let scrollCount = 0;
     let consecutiveNoProgress = 0;
@@ -536,7 +545,7 @@ function createMirrorRunner(mirrorClient, options = {}) {
       job,
       'info',
       mode === 'delete_selected'
-        ? `[iPhone 镜像 · 高速留痕] 开始解除勾选的 ${selectedKeys.size} 个账号拉黑（请勿移动鼠标）`
+        ? `[iPhone 镜像 · 高速留痕] 开始解除勾选的 ${initialSelectedCount} 个账号拉黑（请勿移动鼠标）`
         : mode === 'clean'
         ? `[iPhone 镜像 · 高速留痕] 开始边查边清（范围：${scanScope === 'fast_named' ? '极速精准' : '全量核验'}，单批上限 ${batchRemoveLimit} 人）`
         : `[iPhone 镜像 · 高速留痕] 开始只读扫描生成报告（范围：${scanScope === 'fast_named' ? '极速精准' : '全量核验'}，实时同步画面到控制台）`
@@ -559,7 +568,7 @@ function createMirrorRunner(mirrorClient, options = {}) {
           pushLog(job, 'info', `已达单批移除上限（${batchRemoveLimit} 人），自动暂停防风控`);
           break;
         }
-        if (mode === 'delete_selected' && selectedKeys.size > 0 && job.stats.unblocked >= selectedKeys.size) {
+        if (mode === 'delete_selected' && initialSelectedCount > 0 && remainingKeys.size === 0) {
           job.status = 'completed';
           job.stopReason = 'ALL_SELECTED_DELETED';
           pushLog(job, 'success', `勾选的 ${job.stats.unblocked} 个账号已全部解除拉黑`);
@@ -616,11 +625,19 @@ function createMirrorRunner(mirrorClient, options = {}) {
           continue;
         }
         if (listInfo.isEmptyList || listInfo.rows.length === 0) {
-          job.status = 'completed';
-          job.stopReason = 'EMPTY_OR_END_OF_LIST';
-          pushLog(job, 'info', '黑名单为空或已扫描到底部');
+          if (mode === 'delete_selected' && remainingKeys.size > 0) {
+            job.status = 'stopped';
+            job.stopReason = 'SELECTED_TARGET_NOT_FOUND';
+            pushLog(job, 'warn', `黑名单为空，未能定位到已勾选的 ${remainingKeys.size} 个目标账号`);
+          } else {
+            job.status = 'completed';
+            job.stopReason = 'EMPTY_OR_END_OF_LIST';
+            pushLog(job, 'info', '黑名单为空或已扫描到底部');
+          }
           break;
         }
+
+        listInfo = { ...listInfo, rows: tracker.resolveScreen(listInfo.rows) };
 
         const curPageSig = buildSig(listInfo.rows);
         if (captureScreenshots && curPageSig !== lastLoggedPageSig) {
@@ -634,17 +651,32 @@ function createMirrorRunner(mirrorClient, options = {}) {
         }
 
         let nextRow = null;
+        let matchedTargetKey = null;
         for (const row of listInfo.rows) {
           if (visitedInRun.has(row.rowKey)) continue;
 
           if (mode === 'delete_selected') {
-            const matched =
-              selectedKeys.has(row.rowKey) ||
-              (row.listLooksDeactivated && selectedNames.has(row.displayName));
-            if (!matched) {
+            let hitKey = null;
+            if (remainingKeys.has(row.rowKey)) {
+              hitKey = row.rowKey;
+            } else if (row.anchor?.prevName) {
+              const grp = `${row.anchor.prevName}|${row.displayName}`;
+              if (removedAnchorGroups.has(grp)) {
+                for (const k of remainingKeys) {
+                  const meta = selectedItemMap.get(k);
+                  if (meta && meta.displayName === row.displayName && meta.anchor?.prevName === row.anchor.prevName) {
+                    hitKey = k;
+                    break;
+                  }
+                }
+              }
+            }
+            if (!hitKey) {
               visitedInRun.add(row.rowKey);
+              job.stats.listedTotal++;
               continue;
             }
+            matchedTargetKey = hitKey;
             nextRow = row;
             break;
           }
@@ -657,6 +689,8 @@ function createMirrorRunner(mirrorClient, options = {}) {
               orderIndex: orderCounter++,
               rowKey: row.rowKey,
               displayName: row.displayName,
+              anchor: row.anchor,
+              locationHint: row.locationHint,
               listLooksDeactivated: false,
               verdict: 'ACTIVE',
               reason: 'list_name_normal_fast_mode',
@@ -682,6 +716,26 @@ function createMirrorRunner(mirrorClient, options = {}) {
           if (sig) seenPageSigs.add(sig);
 
           if (consecutiveNoProgress >= 2 || scrollCount >= maxScrolls) {
+            if (mode === 'delete_selected' && remainingKeys.size > 0 && !didRewindToTop && scrollCount < maxScrolls) {
+              didRewindToTop = true;
+              pushLog(job, 'info', `当前位置向下未定位到剩余 ${remainingKeys.size} 个目标，自动滚回黑名单顶部从头检索...`);
+              for (let u = 0; u < 30; u++) {
+                await mirrorClient.scroll(80, 14);
+                await sleep(220);
+              }
+              visitedInRun.clear();
+              seenPageSigs.clear();
+              tracker.reset();
+              consecutiveNoProgress = 0;
+              lastLoggedPageSig = '';
+              continue;
+            }
+            if (mode === 'delete_selected' && remainingKeys.size > 0) {
+              job.status = job.stats.unblocked > 0 ? 'completed' : 'stopped';
+              job.stopReason = 'SELECTED_TARGET_NOT_FOUND';
+              pushLog(job, 'warn', `已浏览 ${job.stats.listedTotal} 行，未能定位到剩余 ${remainingKeys.size} 个已勾选目标，建议重新运行一次预检查刷新清单`);
+              break;
+            }
             job.status = 'completed';
             job.stopReason = scrollCount >= maxScrolls ? 'MAX_SCROLLS_REACHED' : 'END_OF_LIST';
             pushLog(job, 'info', '已滚动至黑名单底部，处理完成');
@@ -767,8 +821,10 @@ function createMirrorRunner(mirrorClient, options = {}) {
           job.stats.errors++;
           job.items.push({
             orderIndex: orderCounter++,
-            rowKey: nextRow.rowKey,
+            rowKey: matchedTargetKey || nextRow.rowKey,
             displayName: nextRow.displayName,
+            anchor: nextRow.anchor,
+            locationHint: nextRow.locationHint,
             verdict: 'LOAD_TIMEOUT',
             reason: 'LOAD_TIMEOUT',
             listScreenshot: listRowShot,
@@ -809,8 +865,10 @@ function createMirrorRunner(mirrorClient, options = {}) {
           job.stats.deactivated++;
           const record = {
             orderIndex: orderCounter++,
-            rowKey: nextRow.rowKey,
+            rowKey: matchedTargetKey || nextRow.rowKey,
             displayName: nextRow.displayName,
+            anchor: nextRow.anchor,
+            locationHint: nextRow.locationHint,
             listLooksDeactivated: nextRow.listLooksDeactivated,
             verdict: 'CONFIRMED_DEACTIVATED',
             reason: profile.reason,
@@ -846,12 +904,16 @@ function createMirrorRunner(mirrorClient, options = {}) {
             record.unblockMethod = res.method;
             record.verifiedOff = res.verifiedOff;
             job.stats.unblocked++;
+            if (matchedTargetKey) remainingKeys.delete(matchedTargetKey);
+            if (nextRow.anchor?.prevName) {
+              removedAnchorGroups.add(`${nextRow.anchor.prevName}|${nextRow.displayName}`);
+            }
             job.items.push(record);
             pushLog(job, 'success', `已解除拉黑并留痕「${nextRow.displayName}」（已保存 ${proofShots.length} 张全过程截图）`);
             await sleep(randomBetween(minDelayMs, maxDelayMs, rng));
           } else {
             job.items.push(record);
-            pushLog(job, 'success', `[扫描] 确认已注销（双信号）：「${nextRow.displayName}」`);
+            pushLog(job, 'success', `[预检查] 确认已注销（双信号）：「${nextRow.displayName}」${nextRow.locationHint ? `（${nextRow.locationHint}）` : ''}`);
             await returnToBlacklist(params, job, 4);
             await sleep(randomBetween(180, 320, rng));
           }
@@ -862,8 +924,10 @@ function createMirrorRunner(mirrorClient, options = {}) {
           job.stats.suspected++;
           job.items.push({
             orderIndex: orderCounter++,
-            rowKey: nextRow.rowKey,
+            rowKey: matchedTargetKey || nextRow.rowKey,
             displayName: nextRow.displayName,
+            anchor: nextRow.anchor,
+            locationHint: nextRow.locationHint,
             listLooksDeactivated: nextRow.listLooksDeactivated,
             verdict: 'SUSPECTED_REVIEW',
             reason: profile.reason,
@@ -882,8 +946,10 @@ function createMirrorRunner(mirrorClient, options = {}) {
         job.stats.active++;
         const activeRecord = {
           orderIndex: orderCounter++,
-          rowKey: nextRow.rowKey,
+          rowKey: matchedTargetKey || nextRow.rowKey,
           displayName: nextRow.displayName,
+          anchor: nextRow.anchor,
+          locationHint: nextRow.locationHint,
           listLooksDeactivated: nextRow.listLooksDeactivated,
           verdict: 'ACTIVE',
           reason: profile.reason,
@@ -910,6 +976,10 @@ function createMirrorRunner(mirrorClient, options = {}) {
           activeRecord.unblockMethod = res.method;
           activeRecord.verifiedOff = res.verifiedOff;
           job.stats.unblocked++;
+          if (matchedTargetKey) remainingKeys.delete(matchedTargetKey);
+          if (nextRow.anchor?.prevName) {
+            removedAnchorGroups.add(`${nextRow.anchor.prevName}|${nextRow.displayName}`);
+          }
           job.items.push(activeRecord);
           pushLog(job, 'success', `已解除拉黑并留痕「${nextRow.displayName}」（方法：${res.method}，已保存 ${proofShots.length} 张全过程截图）`);
           await sleep(randomBetween(minDelayMs, maxDelayMs, rng));

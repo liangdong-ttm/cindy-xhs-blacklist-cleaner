@@ -101,9 +101,130 @@ function isDeactivatedName(text, extraNames = []) {
   return all.some((k) => s === k || s.includes(k));
 }
 
-function stableRowKey(displayName, dupIdx) {
-  const norm = String(displayName || '').trim().toLowerCase();
-  return crypto.createHash('sha1').update(`mac:${norm}#${dupIdx}`).digest('hex').slice(0, 12);
+function contextRowKey(prevAnchor, displayName, slotOffset) {
+  const p = String(prevAnchor || '^TOP').trim().toLowerCase();
+  const n = String(displayName || '').trim().toLowerCase();
+  return crypto.createHash('sha1').update(`ctx:${p}|${n}#${slotOffset}`).digest('hex').slice(0, 14);
+}
+
+function buildLocationHint(prevAnchor, nextAnchor, slotOffset) {
+  const prevLabel = prevAnchor && prevAnchor !== '^TOP' ? `位于「${prevAnchor}」下方` : '位于列表顶部';
+  if (slotOffset > 0) return `${prevLabel}第 ${slotOffset + 1} 条`;
+  if (nextAnchor) return `${prevLabel} / 「${nextAnchor}」上方`;
+  return prevLabel;
+}
+
+/**
+ * Rolling multi-screen blacklist stitcher:
+ * Stitches overlapping viewports across scrolls so identical display names (especially
+ * multiple "用户已注销" accounts on different screens!) always get distinct, stable
+ * context-anchored rowKeys based on their nearest non-deactivated neighbor in the full list.
+ */
+function createRollingBlacklistTracker() {
+  const stream = []; // [{ displayName, listLooksDeactivated, rowKey, anchor, locationHint }]
+
+  function findOverlap(rows) {
+    if (stream.length === 0 || rows.length === 0) return 0;
+    const maxCheck = Math.min(stream.length, rows.length);
+    for (let k = maxCheck; k >= 1; k--) {
+      let ok = true;
+      for (let i = 0; i < k; i++) {
+        if (stream[stream.length - k + i].displayName !== rows[i].displayName) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return k;
+    }
+    return 0;
+  }
+
+  function resolveScreen(rawRows) {
+    const rows = Array.isArray(rawRows) ? rawRows : [];
+    const overlap = findOverlap(rows);
+    const out = [];
+
+    // Re-attach exact existing keys for overlapping rows from previous screen
+    for (let i = 0; i < overlap; i++) {
+      const existing = stream[stream.length - overlap + i];
+      out.push({
+        ...rows[i],
+        rowKey: existing.rowKey,
+        anchor: existing.anchor,
+        locationHint: existing.locationHint,
+      });
+    }
+
+    // Compute context-anchored keys for newly revealed rows below the overlap
+    for (let i = overlap; i < rows.length; i++) {
+      const row = rows[i];
+      // Nearest preceding non-deactivated neighbor in the continuous global stream
+      let prevAnchor = '^TOP';
+      let slotOffset = 0;
+      for (let j = stream.length - 1; j >= 0; j--) {
+        const prev = stream[j];
+        if (!prev.listLooksDeactivated) {
+          prevAnchor = prev.displayName;
+          break;
+        }
+        if (prev.displayName === row.displayName) {
+          slotOffset++;
+        }
+      }
+      // Also handle duplicate active names right after the same anchor
+      if (!row.listLooksDeactivated) {
+        let sameCount = 0;
+        for (let j = 0; j < stream.length; j++) {
+          if (stream[j].displayName === row.displayName) sameCount++;
+        }
+        slotOffset = sameCount;
+      }
+
+      // Nearest following non-deactivated neighbor on the current screen
+      let nextAnchor = '';
+      for (let k = i + 1; k < rows.length; k++) {
+        if (!rows[k].listLooksDeactivated) {
+          nextAnchor = rows[k].displayName;
+          break;
+        }
+      }
+
+      const rowKey = contextRowKey(prevAnchor, row.displayName, slotOffset);
+      const anchor = {
+        prevName: prevAnchor,
+        nextName: nextAnchor,
+        slotOffset,
+        globalIndex: stream.length,
+      };
+      const locationHint = buildLocationHint(prevAnchor, nextAnchor, slotOffset);
+      const enriched = {
+        ...row,
+        rowKey,
+        anchor,
+        locationHint,
+      };
+      stream.push({
+        displayName: row.displayName,
+        listLooksDeactivated: Boolean(row.listLooksDeactivated),
+        rowKey,
+        anchor,
+        locationHint,
+      });
+      out.push(enriched);
+    }
+
+    return out;
+  }
+
+  function reset() {
+    stream.length = 0;
+  }
+
+  return {
+    resolveScreen,
+    reset,
+    getStreamLength: () => stream.length,
+  };
 }
 
 function detectMacRisk(nodes) {
@@ -180,18 +301,37 @@ function parseMacBlacklistRows(nodes, options = {}) {
     deduped.push(c);
   }
 
-  const nameCounts = new Map();
   const rows = deduped.map((n, idx) => {
     const displayName = nodeText(n);
-    const dup = nameCounts.get(displayName) || 0;
-    nameCounts.set(displayName, dup + 1);
-    const rowKey = stableRowKey(displayName, dup);
+    const listLooksDeactivated = isDeactivatedName(displayName, extraNames);
+    // Compute intra-screen context anchor (further stitched across scrolls by RollingBlacklistTracker)
+    let prevAnchor = '^TOP';
+    let slotOffset = 0;
+    for (let j = idx - 1; j >= 0; j--) {
+      const prevName = nodeText(deduped[j]);
+      if (!isDeactivatedName(prevName, extraNames)) {
+        prevAnchor = prevName;
+        break;
+      }
+      if (prevName === displayName) slotOffset++;
+    }
+    let nextAnchor = '';
+    for (let k = idx + 1; k < deduped.length; k++) {
+      const nextName = nodeText(deduped[k]);
+      if (!isDeactivatedName(nextName, extraNames)) {
+        nextAnchor = nextName;
+        break;
+      }
+    }
+    const rowKey = contextRowKey(prevAnchor, displayName, slotOffset);
     const padY = 0.032;
     return {
       index: idx,
       rowKey,
       displayName,
-      listLooksDeactivated: isDeactivatedName(displayName, extraNames),
+      listLooksDeactivated,
+      anchor: { prevName: prevAnchor, nextName: nextAnchor, slotOffset },
+      locationHint: buildLocationHint(prevAnchor, nextAnchor, slotOffset),
       absTap: { x: n.absCx, y: n.absCy },
       relTap: { x: n.relCx, y: n.relCy },
       cropRel: [
@@ -222,6 +362,14 @@ function parseMacProfileDetail(nodes, options = {}) {
 
   if (parseMacBlacklistRows(all, options).hasBlacklistHeader) {
     return { pageType: 'blacklist_list', verdict: 'STILL_ON_LIST', signals: {} };
+  }
+
+  // Own profile ("我" tab) has "编辑资料" or bottom tab bar "标签页栏" — NEVER confuse with another user's profile!
+  const isOwnMeTab = all.some(
+    (n) => /^(编辑资料|标签页栏|去发布)$/.test(nodeText(n))
+  );
+  if (isOwnMeTab) {
+    return { pageType: 'me_tab', verdict: 'OWN_PROFILE', signals: {} };
   }
 
   const topNodes = all.filter((n) => n.relCy >= 0.05 && n.relCy <= 0.58);
@@ -500,36 +648,82 @@ function detectMacXiaohongshuPage(nodes, options = {}) {
     return { page: 'chat_page', action: 'back', label: '从「私信页」返回', backButton: chatPage.backButton };
   }
 
-  // 6. Own "我" page (has 编辑资料 or 设置 button) vs main tab bar
-  const editProfile = findNode(/^编辑资料$/, 0.15, 0.70);
-  const meSettingsIcon = findNode(/^(设置|更多设置|菜单|sidebar|drawer)$/i, 0.04, 0.22);
-  if (editProfile) {
-    if (meSettingsIcon) {
+  // 6. Own "我" page (has 编辑资料 or direct "设置" button next to 编辑资料!)
+  const editProfile = findNode(/^编辑资料$/, 0.12, 0.72);
+  const directSettingsBtn = all.find(
+    (n) => n.role === 'AXButton' && /^(设置|Settings)$/i.test(nodeText(n)) && n.relCy >= 0.12 && n.relCy <= 0.65
+  );
+  const menuBtn = all.find(
+    (n) => n.role === 'AXButton' && /^(菜单|更多设置|sidebar|drawer)$/i.test(nodeText(n)) && n.relCy >= 0.04 && n.relCy <= 0.22
+  );
+  if (editProfile || (directSettingsBtn && menuBtn)) {
+    if (directSettingsBtn) {
       return {
         page: 'me_tab',
         action: 'click',
-        label: '在「我」主页打开菜单/设置',
-        absTap: { x: meSettingsIcon.absCx, y: meSettingsIcon.absCy },
-        relTap: { x: meSettingsIcon.relCx, y: meSettingsIcon.relCy },
+        label: '在「我」主页直接点击「设置」按钮',
+        absTap: { x: directSettingsBtn.absCx, y: directSettingsBtn.absCy },
+        relTap: { x: directSettingsBtn.relCx, y: directSettingsBtn.relCy },
+      };
+    }
+    if (menuBtn) {
+      return {
+        page: 'me_tab',
+        action: 'click',
+        label: '在「我」主页点击左上角「菜单」',
+        absTap: { x: menuBtn.absCx, y: menuBtn.absCy },
+        relTap: { x: menuBtn.relCx, y: menuBtn.relCy },
       };
     }
     return {
       page: 'me_tab',
       action: 'click_rel',
       label: '在「我」主页点击左上角菜单「☰」',
-      relTap: { x: 0.04, y: 0.08 },
+      relTap: { x: 0.035, y: 0.09 },
     };
   }
 
-  const meTab = findNode(/^(我|Me)$/i, 0.75, 0.99);
-  const homeTab = findNode(/^(首页|发现|Home)$/i, 0.04, 0.99);
-  if (meTab && homeTab) {
+  // 6b. Any main tab (首页 / 市集 / 消息): Mac Xiaohongshu exposes [AXGroup] "标签页栏" + 4 unnamed AXButtons at relCy >= 0.90!
+  // The rightmost button (max relCx >= 0.78) is ALWAYS the "我" tab!
+  const tabBarGroup = findNode(/^(标签页栏|Tab Bar)$/i, 0.88, 1.0);
+  const tabMinY = tabBarGroup ? Math.max(0.88, tabBarGroup.relTop - 0.01) : 0.92;
+  const tabMaxY = tabBarGroup ? Math.min(1.0, tabBarGroup.relBottom + 0.01) : 1.0;
+  const bottomTabButtons = all
+    .filter(
+      (n) =>
+        n.role === 'AXButton' &&
+        n.relCy >= tabMinY &&
+        n.relCy <= tabMaxY &&
+        n.absW >= 40 &&
+        !/^(笔记|视频|广告)$/.test(nodeText(n))
+    )
+    .sort((a, b) => a.relCx - b.relCx);
+  const meNamedTab = findNode(/^(我|Me)$/i, 0.75, 1.0);
+  if (meNamedTab) {
     return {
       page: 'main_tab_other',
       action: 'click',
-      label: '点击导航栏「我」',
-      absTap: { x: meTab.absCx, y: meTab.absCy },
-      relTap: { x: meTab.relCx, y: meTab.relCy },
+      label: '点击底部导航「我」',
+      absTap: { x: meNamedTab.absCx, y: meNamedTab.absCy },
+      relTap: { x: meNamedTab.relCx, y: meNamedTab.relCy },
+    };
+  }
+  if (tabBarGroup || bottomTabButtons.length >= 3) {
+    const rightmost = bottomTabButtons[bottomTabButtons.length - 1];
+    if (rightmost && rightmost.relCx >= 0.72) {
+      return {
+        page: 'main_tab_other',
+        action: 'click',
+        label: '点击底部标签页栏最右侧「我」',
+        absTap: { x: rightmost.absCx, y: rightmost.absCy },
+        relTap: { x: rightmost.relCx, y: rightmost.relCy },
+      };
+    }
+    return {
+      page: 'main_tab_other',
+      action: 'click_rel',
+      label: '点击底部标签页栏最右侧「我」',
+      relTap: { x: 0.90, y: 0.975 },
     };
   }
 
@@ -675,6 +869,8 @@ function createMacAppClient() {
 
 module.exports = {
   createMacAppClient,
+  createRollingBlacklistTracker,
+  contextRowKey,
   detectMacRisk,
   parseMacBlacklistRows,
   parseMacProfileDetail,

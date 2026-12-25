@@ -258,7 +258,22 @@
         : `安全护栏生效中：当前单次最多解除拉黑 <strong>${cfg.batchRemoveLimit} 人</strong>、单次最多核验 <strong>${cfg.maxInspect} 人</strong>（可在 Cindy 插件设置页或上方随时调整）。`;
       return;
     }
-    const reasonHint = job.stopReason ? `（${escapeHtml(job.stopReason)}）` : '';
+    const stopReasonLabels = {
+      END_OF_LIST: isEn ? 'End of list' : '已扫至列表底部',
+      EMPTY_OR_END_OF_LIST: isEn ? 'List empty or end reached' : '黑名单为空或已至底部',
+      ALL_SELECTED_DELETED: isEn ? 'All selected unblocked' : '已勾选目标全部解除完成',
+      BATCH_REMOVE_LIMIT_REACHED: isEn ? 'Batch safety cap reached' : '已达单批安全上限自动暂停',
+      MAX_INSPECT_REACHED: isEn ? 'Inspect limit reached' : '已达单轮核验上限',
+      MAX_SCROLLS_REACHED: isEn ? 'Max scroll cap reached' : '已达最大翻屏上限',
+      SELECTED_TARGET_NOT_FOUND: isEn
+        ? 'Selected target not found — re-run precheck to refresh'
+        : '未定位到剩余已勾选目标，建议重新运行预检查刷新清单',
+      NOT_ON_BLACKLIST_PAGE: isEn ? 'Not on Blacklist page' : '未进入黑名单页，请手动打开 设置 → 隐私设置 → 黑名单',
+      RISK_CONTROL_DETECTED: isEn ? 'Risk control triggered — paused' : '检测到风控提示，已紧急停机',
+      USER_STOPPED: isEn ? 'Stopped by user' : '已手动停止',
+    };
+    const reasonText = job.stopReason ? (stopReasonLabels[job.stopReason] || job.stopReason) : '';
+    const reasonHint = reasonText ? `（${escapeHtml(reasonText)}）` : '';
     bannerEl.innerHTML = isEn
       ? `Current batch: listed <strong>${listed}</strong> · checked <strong>${checked}/${cfg.maxInspect}</strong> · deactivated <strong>${deactivated}</strong> · unblocked <strong>${unblocked}/${cfg.batchRemoveLimit}</strong> · errors <strong>${errors}</strong> · audit shots <strong>${auditFrames.length}</strong> ${reasonHint}`
       : `本轮操作数量：扫描列表 <strong>${listed} 行</strong> · 核验详情 <strong>${checked} / ${cfg.maxInspect} 人</strong> · 确认已注销 <strong>${deactivated} 人</strong> · 实际解除拉黑 <strong>${unblocked} / ${cfg.batchRemoveLimit} 人</strong> · 异常 <strong>${errors}</strong> · 留痕截图 <strong>${auditFrames.length} 张</strong> ${reasonHint}`;
@@ -607,6 +622,13 @@
       nameDiv.style.fontWeight = '600';
       nameDiv.textContent = item.displayName || item.rowKey;
       tdList.appendChild(nameDiv);
+      if (item.locationHint) {
+        const locDiv = document.createElement('div');
+        locDiv.className = 'muted';
+        locDiv.style.fontSize = '11px';
+        locDiv.textContent = item.locationHint;
+        tdList.appendChild(locDiv);
+      }
       if (item.listScreenshot) {
         const img = document.createElement('img');
         img.className = 'thumb-row';
@@ -875,12 +897,19 @@
     const cfg = readFormConfig();
     const chosen = reportItems.filter((it) => selectedKeys.has(it.rowKey));
     const names = Array.from(new Set(chosen.map((it) => it.displayName).filter(Boolean)));
+    const selectedItems = chosen.map((it) => ({
+      rowKey: it.rowKey,
+      displayName: it.displayName,
+      anchor: it.anchor || null,
+      locationHint: it.locationHint || null,
+    }));
     try {
       const res = await rpc('blacklist/start', {
         ...cfg,
         mode: 'delete_selected',
         selectedRowKeys: Array.from(selectedKeys),
         selectedDisplayNames: names,
+        selectedItems,
       }, 45000);
       renderJob(res.job);
       startPolling();

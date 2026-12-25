@@ -168,3 +168,262 @@ test('createMacAppRunner precheck mode strictly extracts deactivated data with Z
   assert.equal(job.items[0].verdict, 'CONFIRMED_DEACTIVATED');
   assert.equal(job.items[0].actionTaken, 'pending_review');
 });
+
+test('Issue #1: parseMacProfileDetail never misclassifies own Me page, and runner auto-navigates Home -> Me -> Settings -> Privacy -> Blacklist', async () => {
+  const meNodes = [
+    ax('AXButton', '菜单', 0.02, 0.08, 0.03, 0.03),
+    ax('AXStaticText', '测试本人账号', 0.14, 0.14, 0.2, 0.03),
+    ax('AXGenericElement', '小红书号：99887766', 0.14, 0.18, 0.2, 0.02),
+    ax('AXButton', '编辑资料', 0.82, 0.30, 0.10, 0.03),
+    ax('AXButton', '设置', 0.94, 0.30, 0.04, 0.03),
+    ax('AXGroup', '标签页栏', 0.0, 0.95, 1.0, 0.05),
+    ax('AXButton', '', 0.05, 0.95, 0.10, 0.04),
+    ax('AXButton', '', 0.25, 0.95, 0.10, 0.04),
+    ax('AXButton', '', 0.65, 0.95, 0.10, 0.04),
+    ax('AXButton', '', 0.85, 0.95, 0.10, 0.04),
+  ];
+  const profCheck = parseMacProfileDetail(meNodes);
+  assert.equal(profCheck.pageType, 'me_tab');
+  assert.equal(profCheck.verdict, 'OWN_PROFILE');
+
+  const homeNodes = [
+    ax('AXStaticText', '发现', 0.44, 0.06, 0.08, 0.03),
+    ax('AXStaticText', '推荐笔记标题', 0.10, 0.20, 0.30, 0.03),
+    ax('AXGroup', '标签页栏', 0.0, 0.95, 1.0, 0.05),
+    ax('AXButton', '', 0.05, 0.95, 0.10, 0.04),
+    ax('AXButton', '', 0.25, 0.95, 0.10, 0.04),
+    ax('AXButton', '', 0.65, 0.95, 0.10, 0.04),
+    ax('AXButton', '', 0.85, 0.95, 0.10, 0.04),
+  ];
+  const homeDet = detectMacXiaohongshuPage(homeNodes);
+  assert.equal(homeDet.page, 'main_tab_other');
+  assert.equal(homeDet.action, 'click');
+  assert.ok(homeDet.relTap.x > 0.85);
+
+  const meDet = detectMacXiaohongshuPage(meNodes);
+  assert.equal(meDet.page, 'me_tab');
+  assert.equal(meDet.action, 'click');
+  assert.match(meDet.label, /设置/);
+
+  let screen = 'home';
+  const trace = [];
+  const mockClient = {
+    async focus() { return { ok: true }; },
+    async cropLast() { return { ok: true, screenshotDataUrl: 'data:image/jpeg;base64,AA==' }; },
+    async inspect() {
+      if (screen === 'home') return { ok: true, nodes: homeNodes };
+      if (screen === 'me') return { ok: true, nodes: meNodes };
+      if (screen === 'settings') {
+        return {
+          ok: true,
+          nodes: [
+            ax('AXStaticText', '设置', 0.46, 0.06, 0.08, 0.02),
+            ax('AXButton', '隐私设置', 0.05, 0.32, 0.9, 0.05),
+          ],
+        };
+      }
+      if (screen === 'privacy') {
+        return {
+          ok: true,
+          nodes: [
+            ax('AXStaticText', '隐私设置', 0.45, 0.06, 0.10, 0.02),
+            ax('AXGenericElement', '黑名单', 0.05, 0.42, 0.9, 0.05),
+          ],
+        };
+      }
+      return {
+        ok: true,
+        nodes: [
+          ax('AXButton', 'navi back', 0.02, 0.06, 0.05, 0.04),
+          ax('AXHeading', '黑名单', 0.45, 0.07, 0.1, 0.02),
+          ax('AXStaticText', '正常用户A', 0.08, 0.15, 0.2, 0.02),
+        ],
+      };
+    },
+    async clickAbs(x, y) {
+      trace.push({ from: screen, x: Math.round(x), y: Math.round(y) });
+      if (screen === 'home' && x > 1550 && y > 900) screen = 'me';
+      else if (screen === 'me' && x > 1600 && y > 400 && y < 500) screen = 'settings';
+      else if (screen === 'settings') screen = 'privacy';
+      else if (screen === 'privacy') screen = 'blacklist';
+      return { ok: true };
+    },
+    async clickRel() { return { ok: true }; },
+    async scroll() { return { ok: true }; },
+  };
+
+  const runner = createMacAppRunner(mockClient, { sleep: async () => {} });
+  const job = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', maxInspect: 5 });
+  assert.equal(job.status, 'completed');
+  assert.equal(job.stopReason, 'END_OF_LIST');
+  assert.deepEqual(trace.map((t) => t.from), ['home', 'me', 'settings', 'privacy']);
+  assert.equal(job.stats.listedTotal, 1);
+});
+
+test('Issue #2 + Comment: cross-screen duplicate 用户已注销 get distinct context rowKeys, bottom-start delete_selected auto-rewinds to top, unblocks only selected, and reports SELECTED_TARGET_NOT_FOUND', async () => {
+  // Backing list with 3 distinct deactivated accounts across multiple screens (including 2 consecutive under 正常乙)
+  const listData = [
+    { id: 'u1', name: '正常甲', deactivated: false },
+    { id: 'd1', name: '用户已注销', deactivated: true },
+    { id: 'u2', name: '正常中转1', deactivated: false },
+    { id: 'u3', name: '正常中转2', deactivated: false },
+    { id: 'u4', name: '正常乙', deactivated: false },
+    { id: 'd2', name: '用户已注销', deactivated: true },
+    { id: 'd3', name: '用户已注销', deactivated: true },
+    { id: 'u5', name: '正常丙', deactivated: false },
+    { id: 'u6', name: '正常丁', deactivated: false },
+  ];
+
+  const removedIds = new Set();
+  const pageSize = 4;
+  let viewportStart = 0;
+  let screen = 'blacklist';
+  let activeUser = null;
+  let switchOn = true;
+
+  function visibleList() {
+    const alive = listData.filter((u) => !removedIds.has(u.id));
+    const maxStart = Math.max(0, alive.length - pageSize);
+    viewportStart = Math.max(0, Math.min(viewportStart, maxStart));
+    return alive.slice(viewportStart, viewportStart + pageSize);
+  }
+
+  const mockClient = {
+    async focus() { return { ok: true }; },
+    async cropLast() { return { ok: true, screenshotDataUrl: 'data:image/jpeg;base64,AA==' }; },
+    async inspect() {
+      if (screen === 'blacklist') {
+        const rows = visibleList();
+        const nodes = [
+          ax('AXButton', 'navi back', 0.02, 0.06, 0.05, 0.04),
+          ax('AXHeading', '黑名单', 0.45, 0.07, 0.1, 0.02),
+          ...rows.map((u, i) => ax('AXStaticText', u.name, 0.08, 0.16 + i * 0.15, 0.25, 0.03)),
+        ];
+        return { ok: true, nodes };
+      }
+      if (screen === 'profile') {
+        return {
+          ok: true,
+          nodes: [
+            ax('AXButton', '返回', 0.02, 0.06, 0.04, 0.03),
+            ax('AXButton', activeUser.name, 0.12, 0.14, 0.15, 0.03),
+            ax('AXGenericElement', activeUser.deactivated ? '小红书号：(null)' : '小红书号：123456', 0.12, 0.18, 0.2, 0.02),
+            ax('AXButton', '私信', 0.90, 0.24, 0.06, 0.03),
+          ],
+        };
+      }
+      if (screen === 'chat') {
+        return {
+          ok: true,
+          nodes: [
+            ax('AXButton', 'navi back', 0.02, 0.06, 0.04, 0.03),
+            ax('AXButton', 'icon message more', 0.92, 0.06, 0.05, 0.04),
+            ax('AXStaticText', '只能发送1条消息', 0.05, 0.12, 0.8, 0.03),
+          ],
+        };
+      }
+      return {
+        ok: true,
+        nodes: [
+          ax('AXButton', 'navi back', 0.02, 0.06, 0.04, 0.03),
+          ax('AXStaticText', '加入黑名单', 0.05, 0.30, 0.6, 0.04),
+          ax('AXCheckBox', '加入黑名单', 0.92, 0.31, 0.04, 0.02, switchOn ? '1' : '0'),
+          ax('AXStaticText', '清空聊天记录', 0.05, 0.42, 0.6, 0.04),
+        ],
+      };
+    },
+    async clickAbs(x, y) {
+      if (screen === 'blacklist') {
+        const relY = (y - 200) / 800;
+        const rows = visibleList();
+        const idx = rows.findIndex((_, i) => Math.abs(relY - (0.16 + i * 0.15 + 0.015)) < 0.05);
+        if (idx >= 0) {
+          activeUser = rows[idx];
+          switchOn = true;
+          screen = 'profile';
+        }
+      } else if (screen === 'profile') {
+        if (x < 1080) screen = 'blacklist';
+        else screen = 'chat';
+      } else if (screen === 'chat') {
+        if (x < 1080) screen = 'profile';
+        else screen = 'chat_settings';
+      } else if (screen === 'chat_settings') {
+        if (x < 1080) screen = 'chat';
+        else {
+          switchOn = false;
+          removedIds.add(activeUser.id);
+        }
+      }
+      return { ok: true };
+    },
+    async clickRel() { return { ok: true }; },
+    async scroll(lines) {
+      if (lines < 0) viewportStart += 2;
+      else if (lines > 0) viewportStart = Math.max(0, viewportStart - 4);
+      return { ok: true };
+    },
+  };
+
+  const runner = createMacAppRunner(mockClient, { sleep: async () => {}, rng: () => 0.1 });
+
+  // 1) Precheck across all screens -> must find 3 DISTINCT rowKeys for d1, d2, d3
+  const preJob = await runner.runBatchSync({ mode: 'precheck', scanScope: 'fast_named', maxInspect: 20 });
+  assert.equal(preJob.status, 'completed');
+  assert.equal(preJob.stats.deactivated, 3);
+  assert.equal(preJob.stats.unblocked, 0);
+  const deactItems = preJob.items.filter((it) => it.verdict === 'CONFIRMED_DEACTIVATED');
+  assert.equal(deactItems.length, 3);
+  const uniqueKeys = new Set(deactItems.map((it) => it.rowKey));
+  assert.equal(uniqueKeys.size, 3);
+  assert.match(deactItems[0].locationHint, /位于「正常甲」下方/);
+  assert.match(deactItems[1].locationHint, /位于「正常乙」下方/);
+  assert.match(deactItems[2].locationHint, /位于「正常乙」下方第 2 条/);
+
+  // At this point, viewportStart is at the BOTTOM of the list (just like real colleague's Issue #2!)
+  assert.ok(viewportStart > 0);
+
+  // 2) Select ONLY d1 (top of list) while viewport is STILL at bottom -> must auto-rewind to top and unblock ONLY d1!
+  const targetD1 = deactItems[0];
+  const delOneJob = await runner.runBatchSync({
+    mode: 'delete_selected',
+    selectedRowKeys: [targetD1.rowKey],
+    selectedItems: [{ rowKey: targetD1.rowKey, displayName: targetD1.displayName, anchor: targetD1.anchor }],
+    batchRemoveLimit: 5,
+  });
+  assert.equal(delOneJob.status, 'completed');
+  assert.equal(delOneJob.stopReason, 'ALL_SELECTED_DELETED');
+  assert.equal(delOneJob.stats.unblocked, 1);
+  assert.equal(removedIds.has('d1'), true);
+  assert.equal(removedIds.has('d2'), false);
+  assert.equal(removedIds.has('d3'), false);
+
+  // 3) Select BOTH consecutive d2 & d3 under 正常乙 -> must unblock both safely!
+  const targetD2 = deactItems[1];
+  const targetD3 = deactItems[2];
+  const delPairJob = await runner.runBatchSync({
+    mode: 'delete_selected',
+    selectedRowKeys: [targetD2.rowKey, targetD3.rowKey],
+    selectedItems: [
+      { rowKey: targetD2.rowKey, displayName: targetD2.displayName, anchor: targetD2.anchor },
+      { rowKey: targetD3.rowKey, displayName: targetD3.displayName, anchor: targetD3.anchor },
+    ],
+    batchRemoveLimit: 5,
+  });
+  assert.equal(delPairJob.status, 'completed');
+  assert.equal(delPairJob.stopReason, 'ALL_SELECTED_DELETED');
+  assert.equal(delPairJob.stats.unblocked, 2);
+  assert.equal(removedIds.has('d2'), true);
+  assert.equal(removedIds.has('d3'), true);
+
+  // 4) Nonexistent selectedRowKey -> must NOT silently return END_OF_LIST with 0 listed; must report SELECTED_TARGET_NOT_FOUND
+  const missJob = await runner.runBatchSync({
+    mode: 'delete_selected',
+    selectedRowKeys: ['nonexistent_anchor_key'],
+    batchRemoveLimit: 5,
+  });
+  assert.equal(missJob.status, 'stopped');
+  assert.equal(missJob.stopReason, 'SELECTED_TARGET_NOT_FOUND');
+  assert.ok(missJob.stats.listedTotal > 0);
+  assert.equal(missJob.stats.unblocked, 0);
+});

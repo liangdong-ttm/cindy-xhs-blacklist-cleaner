@@ -392,15 +392,48 @@ func doCropLast(cropRel: [Double]?, markerRel: [Double]?, maxWidth: Int, quality
     return ["ok": true, "screenshotDataUrl": url]
 }
 
-func doFocus(win: MacAppWin) -> [String: Any] {
-    if let app = NSRunningApplication(processIdentifier: win.pid) {
-        app.activate()
+func raiseWindowToFront(win: MacAppWin) {
+    let appEl = AXUIElementCreateApplication(win.pid)
+    AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    var winRef: AnyObject?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success, let w = winRef {
+        AXUIElementPerformAction(w as! AXUIElement, kAXRaiseAction as CFString)
+    } else if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winRef) == .success,
+              let arr = winRef as? [AXUIElement], let w = arr.first {
+        AXUIElementPerformAction(w, kAXRaiseAction as CFString)
     }
-    usleep(160_000)
+    if let app = NSRunningApplication(processIdentifier: win.pid) {
+        if #available(macOS 14.0, *) {
+            app.activate()
+        } else {
+            app.activate(options: [.activateIgnoringOtherApps])
+        }
+    }
+}
+
+func doFocus(win: MacAppWin) -> [String: Any] {
+    raiseWindowToFront(win: win)
+    usleep(260_000)
+    // Click safe neutral titlebar center-right to guarantee key window focus without touching iOS content
+    let titlePt = CGPoint(x: win.x + win.w * 0.72, y: win.y + 14.0)
+    if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: titlePt, mouseButton: .left),
+       let dn = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: titlePt, mouseButton: .left),
+       let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: titlePt, mouseButton: .left) {
+        mv.post(tap: .cghidEventTap)
+        usleep(30_000)
+        dn.post(tap: .cghidEventTap)
+        usleep(35_000)
+        up.post(tap: .cghidEventTap)
+    }
+    usleep(120_000)
     return ["ok": true, "window": winDict(win)]
 }
 
 func doClickAbs(x: Double, y: Double) -> [String: Any] {
+    if let win = findMacXhsWindow() {
+        raiseWindowToFront(win: win)
+        usleep(60_000)
+    }
     let pt = CGPoint(x: x, y: y)
     guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left),
           let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
@@ -416,12 +449,14 @@ func doClickAbs(x: Double, y: Double) -> [String: Any] {
 }
 
 func doScroll(win: MacAppWin, deltaPerStep: Int32, steps: Int) -> [String: Any] {
+    raiseWindowToFront(win: win)
+    usleep(60_000)
     let pt = CGPoint(x: win.x + win.w * 0.5, y: win.y + win.h * 0.55)
     if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
         move.post(tap: .cghidEventTap)
     }
     usleep(35_000)
-    let totalSteps = max(3, min(35, steps))
+    let totalSteps = max(3, min(40, steps))
     for i in 0..<totalSteps {
         guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: deltaPerStep, wheel2: 0, wheel3: 0) else {
             continue

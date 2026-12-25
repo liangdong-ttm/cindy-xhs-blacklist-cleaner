@@ -1,6 +1,7 @@
 'use strict';
 
 const {
+  createRollingBlacklistTracker,
   detectMacRisk,
   parseMacBlacklistRows,
   parseMacProfileDetail,
@@ -46,8 +47,8 @@ function createMacAppRunner(macClient, opts = {}) {
     };
     job.liveFrame = entry;
     job.auditFrames.push(entry);
-    if (job.auditFrames.length > 180) {
-      job.auditFrames.splice(0, job.auditFrames.length - 180);
+    if (job.auditFrames.length > 80) {
+      job.auditFrames.splice(0, job.auditFrames.length - 80);
     }
     if (Array.isArray(targetProofArr)) {
       targetProofArr.push(entry);
@@ -421,6 +422,29 @@ function createMacAppRunner(macClient, opts = {}) {
     return { ok: true, method: 'mac_app_im_switch', verifiedOff };
   }
 
+  async function scrollBackToTop(params, job, maxUpScrolls = 45) {
+    let prevTopSig = '';
+    let sameCount = 0;
+    for (let i = 0; i < maxUpScrolls; i++) {
+      if (job && job.stopRequested) return false;
+      const snap = await macClient.inspect({ includeShot: false });
+      if (!snap.ok) break;
+      const info = parseMacBlacklistRows(snap.nodes || [], params);
+      if (!info.isBlacklistPage) break;
+      const topSig = (info.rows || []).slice(0, 4).map((r) => r.displayName).join('|');
+      if (topSig && topSig === prevTopSig) {
+        sameCount++;
+        if (sameCount >= 2) return true;
+      } else {
+        sameCount = 0;
+      }
+      prevTopSig = topSig;
+      await macClient.scroll(90, 14);
+      await sleep(260);
+    }
+    return true;
+  }
+
   async function runJobLoop(job, params) {
     const rawMode = String(params.mode || 'precheck');
     const mode = rawMode === 'clean' || rawMode === 'delete_selected' ? rawMode : 'precheck';
@@ -429,21 +453,29 @@ function createMacAppRunner(macClient, opts = {}) {
     const captureScreenshots = params.captureScreenshots !== false;
     const maxInspect = Math.max(1, Math.min(1500, Number(params.maxInspect || 30)));
     const batchRemoveLimit = Math.max(1, Math.min(50, Number(params.batchRemoveLimit || 5)));
-    const maxScrolls = Math.max(1, Math.min(400, Number(params.maxScrolls || 220)));
+    const maxScrolls = Math.max(1, Math.min(500, Number(params.maxScrolls || 360)));
     const minDelayMs = Math.max(400, Number(params.minDelayMs || 1500));
     const maxDelayMs = Math.max(minDelayMs, Number(params.maxDelayMs || 3000));
     const skipCachedActive = params.skipCachedActive !== false;
 
-    const selectedKeys = new Set(Array.isArray(params.selectedRowKeys) ? params.selectedRowKeys : []);
-    const selectedNames = new Set(Array.isArray(params.selectedDisplayNames) ? params.selectedDisplayNames : []);
+    const remainingKeys = new Set(Array.isArray(params.selectedRowKeys) ? params.selectedRowKeys : []);
+    const selectedItemMap = new Map(
+      (Array.isArray(params.selectedItems) ? params.selectedItems : [])
+        .filter((it) => it && it.rowKey)
+        .map((it) => [it.rowKey, it])
+    );
+    const removedAnchorGroups = new Set(); // "prevName|displayName" where an earlier duplicate was removed in this run
     const seenActiveKeys = new Set(Array.isArray(params.cachedActiveKeys) ? params.cachedActiveKeys : []);
     const visitedInRun = new Set();
+    const tracker = createRollingBlacklistTracker();
 
     let scrollCount = 0;
     let consecutiveNoProgress = 0;
     const seenPageSigs = new Set();
     let lastLoggedPageSig = '';
     let orderCounter = 0;
+    let didRewindToTop = false;
+    const initialSelectedCount = remainingKeys.size;
 
     pushLog(
       job,
@@ -451,13 +483,13 @@ function createMacAppRunner(macClient, opts = {}) {
       isReadOnlyPrecheck
         ? `[Mac 版小红书 · 预检查模式（只读零删除）] 开始提取黑名单数据与已注销核对清单（范围：${scanScope === 'fast_named' ? '极速精准' : '全量核验'}，上限 ${maxInspect} 人）`
         : mode === 'delete_selected'
-        ? `[Mac 版小红书 · 清理模式] 开始解除勾选的 ${selectedKeys.size} 个已注销账号拉黑（本批上限 ${batchRemoveLimit} 人）`
+        ? `[Mac 版小红书 · 清理模式] 开始精准定位并解除勾选的 ${initialSelectedCount} 个已注销账号拉黑（本批上限 ${batchRemoveLimit} 人）`
         : `[Mac 版小红书 · 边查边清] 开始核验并清理已注销账号（本批上限 ${batchRemoveLimit} 人）`
     );
 
     try {
       await macClient.focus();
-      await sleep(160);
+      await sleep(220);
 
       while (!job.stopRequested) {
         if (job.stats.checked >= maxInspect) {
@@ -472,7 +504,7 @@ function createMacAppRunner(macClient, opts = {}) {
           pushLog(job, 'info', `已达单批安全移除上限（${batchRemoveLimit} 人），自动暂停防误操作与风控`);
           break;
         }
-        if (mode === 'delete_selected' && selectedKeys.size > 0 && job.stats.unblocked >= selectedKeys.size) {
+        if (mode === 'delete_selected' && initialSelectedCount > 0 && remainingKeys.size === 0) {
           job.status = 'completed';
           job.stopReason = 'ALL_SELECTED_DELETED';
           pushLog(job, 'success', `勾选的 ${job.stats.unblocked} 个已注销账号已全部解除拉黑`);
@@ -491,8 +523,8 @@ function createMacAppRunner(macClient, opts = {}) {
           break;
         }
 
-        const listInfo = parseMacBlacklistRows(snap.nodes || [], params);
-        if (!listInfo.isBlacklistPage) {
+        const rawListInfo = parseMacBlacklistRows(snap.nodes || [], params);
+        if (!rawListInfo.isBlacklistPage) {
           pushLog(job, 'warn', 'Mac 版小红书当前不在「黑名单」列表页，启动自动寻路容错...');
           const navRes = await navigateToBlacklist(params, job, 10);
           if (navRes.stopped) { job.status = 'stopped'; job.stopReason = 'USER_STOPPED'; break; }
@@ -506,12 +538,22 @@ function createMacAppRunner(macClient, opts = {}) {
           continue;
         }
 
-        if (listInfo.isEmptyList || listInfo.rows.length === 0) {
-          job.status = 'completed';
-          job.stopReason = 'EMPTY_OR_END_OF_LIST';
-          pushLog(job, 'info', '黑名单为空或已扫描到底部');
+        if (rawListInfo.isEmptyList || rawListInfo.rows.length === 0) {
+          if (mode === 'delete_selected' && remainingKeys.size > 0) {
+            job.status = 'stopped';
+            job.stopReason = 'SELECTED_TARGET_NOT_FOUND';
+            pushLog(job, 'warn', `黑名单为空，未能定位到已勾选的 ${remainingKeys.size} 个目标账号`);
+          } else {
+            job.status = 'completed';
+            job.stopReason = 'EMPTY_OR_END_OF_LIST';
+            pushLog(job, 'info', '黑名单为空或已扫描到底部');
+          }
           break;
         }
+
+        // Stitch current screen into rolling global list so duplicate "用户已注销" rows across screens keep distinct context-anchored rowKeys!
+        const stitchedRows = tracker.resolveScreen(rawListInfo.rows);
+        const listInfo = { ...rawListInfo, rows: stitchedRows };
 
         const curPageSig = buildSig(listInfo.rows);
         if (captureScreenshots && curPageSig !== lastLoggedPageSig) {
@@ -525,17 +567,33 @@ function createMacAppRunner(macClient, opts = {}) {
         }
 
         let nextRow = null;
+        let matchedTargetKey = null;
         for (const row of listInfo.rows) {
           if (visitedInRun.has(row.rowKey)) continue;
 
           if (mode === 'delete_selected') {
-            const matched =
-              selectedKeys.has(row.rowKey) ||
-              (row.listLooksDeactivated && selectedNames.has(row.displayName));
-            if (!matched) {
+            let hitKey = null;
+            if (remainingKeys.has(row.rowKey)) {
+              hitKey = row.rowKey;
+            } else if (row.anchor?.prevName) {
+              // Safe same-anchor fallback ONLY when an earlier consecutive row in this exact neighbor group was already unblocked in this batch
+              const grp = `${row.anchor.prevName}|${row.displayName}`;
+              if (removedAnchorGroups.has(grp)) {
+                for (const k of remainingKeys) {
+                  const meta = selectedItemMap.get(k);
+                  if (meta && meta.displayName === row.displayName && meta.anchor?.prevName === row.anchor.prevName) {
+                    hitKey = k;
+                    break;
+                  }
+                }
+              }
+            }
+            if (!hitKey) {
               visitedInRun.add(row.rowKey);
+              job.stats.listedTotal++;
               continue;
             }
+            matchedTargetKey = hitKey;
             nextRow = row;
             break;
           }
@@ -548,6 +606,8 @@ function createMacAppRunner(macClient, opts = {}) {
               orderIndex: orderCounter++,
               rowKey: row.rowKey,
               displayName: row.displayName,
+              anchor: row.anchor,
+              locationHint: row.locationHint,
               listLooksDeactivated: false,
               verdict: 'ACTIVE',
               reason: 'list_name_normal_fast_mode',
@@ -573,9 +633,33 @@ function createMacAppRunner(macClient, opts = {}) {
           if (sig) seenPageSigs.add(sig);
 
           if (consecutiveNoProgress >= 2 || scrollCount >= maxScrolls) {
+            // In delete_selected mode, if we started mid-list / at bottom after precheck and haven't searched from the very top yet, rewind to top once!
+            if (mode === 'delete_selected' && remainingKeys.size > 0 && !didRewindToTop && scrollCount < maxScrolls) {
+              didRewindToTop = true;
+              pushLog(job, 'info', `当前位置向下未定位到剩余 ${remainingKeys.size} 个目标，自动滚回黑名单顶部从头检索...`);
+              await scrollBackToTop(params, job, 45);
+              visitedInRun.clear();
+              seenPageSigs.clear();
+              tracker.reset();
+              consecutiveNoProgress = 0;
+              lastLoggedPageSig = '';
+              continue;
+            }
+
+            if (mode === 'delete_selected' && remainingKeys.size > 0) {
+              job.status = job.stats.unblocked > 0 ? 'completed' : 'stopped';
+              job.stopReason = 'SELECTED_TARGET_NOT_FOUND';
+              pushLog(
+                job,
+                'warn',
+                `已从头至尾浏览 ${job.stats.listedTotal} 行，未能定位到剩余 ${remainingKeys.size} 个已勾选目标（可能列表位置已变化或已在其他设备解除），建议重新运行一次预检查刷新清单`
+              );
+              break;
+            }
+
             job.status = 'completed';
             job.stopReason = scrollCount >= maxScrolls ? 'MAX_SCROLLS_REACHED' : 'END_OF_LIST';
-            pushLog(job, 'info', `已扫描至黑名单底部（共提取 ${job.stats.listedTotal} 条，确认已注销 ${job.stats.deactivated} 人）`);
+            pushLog(job, 'info', `已扫描至黑名单底部（共浏览 ${job.stats.listedTotal} 条，确认已注销 ${job.stats.deactivated} 人）`);
             break;
           }
 
@@ -588,7 +672,7 @@ function createMacAppRunner(macClient, opts = {}) {
 
         visitedInRun.add(nextRow.rowKey);
         job.stats.listedTotal++;
-        job.currentTarget = { rowKey: nextRow.rowKey, displayName: nextRow.displayName };
+        job.currentTarget = { rowKey: nextRow.rowKey, displayName: nextRow.displayName, locationHint: nextRow.locationHint };
 
         const proofShots = [];
         let listRowShot = null;
@@ -688,8 +772,10 @@ function createMacAppRunner(macClient, opts = {}) {
           job.stats.deactivated++;
           const record = {
             orderIndex: orderCounter++,
-            rowKey: nextRow.rowKey,
+            rowKey: matchedTargetKey || nextRow.rowKey,
             displayName: nextRow.displayName,
+            anchor: nextRow.anchor,
+            locationHint: nextRow.locationHint,
             listLooksDeactivated: nextRow.listLooksDeactivated,
             verdict: 'CONFIRMED_DEACTIVATED',
             reason: profile.reason,
@@ -719,12 +805,14 @@ function createMacAppRunner(macClient, opts = {}) {
             record.unblockMethod = res.method;
             record.verifiedOff = res.verifiedOff;
             job.stats.unblocked++;
+            if (matchedTargetKey) remainingKeys.delete(matchedTargetKey);
+            if (nextRow.anchor?.prevName) removedAnchorGroups.add(`${nextRow.anchor.prevName}|${nextRow.displayName}`);
             job.items.push(record);
-            pushLog(job, 'success', `已解除拉黑并留痕「${nextRow.displayName}」（已保存 ${proofShots.length} 张全过程截图）`);
+            pushLog(job, 'success', `已解除拉黑并留痕「${nextRow.displayName}」（${nextRow.locationHint || ''}，已保存 ${proofShots.length} 张全过程截图）`);
             await sleep(randomBetween(minDelayMs, maxDelayMs, rng));
           } else {
             job.items.push(record);
-            pushLog(job, 'success', `[预检查·只读] 确认已注销（双信号）：「${nextRow.displayName}」(${profile.signals.redIdRawText || '小红书号：(null)'}) — 未删除，已列入核对清单`);
+            pushLog(job, 'success', `[预检查·只读] 确认已注销（双信号）：「${nextRow.displayName}」（${nextRow.locationHint || ''} · ${profile.signals.redIdRawText || '小红书号：(null)'}）— 未删除，已列入核对清单`);
             await clickBack(profile.backButton);
             await sleep(380);
           }
@@ -737,6 +825,8 @@ function createMacAppRunner(macClient, opts = {}) {
             orderIndex: orderCounter++,
             rowKey: nextRow.rowKey,
             displayName: nextRow.displayName,
+            anchor: nextRow.anchor,
+            locationHint: nextRow.locationHint,
             listLooksDeactivated: nextRow.listLooksDeactivated,
             verdict: 'SUSPECTED_REVIEW',
             reason: profile.reason,
