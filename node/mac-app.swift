@@ -36,7 +36,9 @@ func nowMs() -> Double {
 
 func emitJson(_ obj: [String: Any]) {
     if let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
-       let str = String(data: data, encoding: .utf8) {
+       var str = String(data: data, encoding: .utf8) {
+        str = str.replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+                 .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
         print(str)
         fflush(stdout)
     } else {

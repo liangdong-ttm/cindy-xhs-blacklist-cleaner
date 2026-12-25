@@ -913,17 +913,24 @@ function createMacAppClient() {
       if (stderrBuf.length > 4000) stderrBuf = stderrBuf.slice(-4000);
     });
 
-    daemonRl = readline.createInterface({ input: proc.stdout });
-    daemonRl.on('line', (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let msg;
-      try { msg = JSON.parse(trimmed); } catch { return; }
-      const entry = pending.get(msg.id);
-      if (!entry) return;
-      clearTimeout(entry.timer);
-      pending.delete(msg.id);
-      entry.resolve(msg);
+    // Split strictly on LF ('\n') instead of Node readline, because readline splits on U+2028/U+2029 inside user bios!
+    let stdoutBuf = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk;
+      let nlIdx;
+      while ((nlIdx = stdoutBuf.indexOf('\n')) >= 0) {
+        const line = stdoutBuf.slice(0, nlIdx).trim();
+        stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        const entry = pending.get(msg.id);
+        if (!entry) continue;
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg);
+      }
     });
 
     proc.on('exit', (code) => {
@@ -937,18 +944,35 @@ function createMacAppClient() {
     return proc;
   }
 
-  function sendDaemonCmd(payload, timeoutMs = 15000) {
-    const run = async () => {
+  function sendDaemonCmd(payload, timeoutMs = 15000, allowRetry = false) {
+    const execOnce = async () => {
       const proc = await ensureDaemon();
       const id = nextReqId++;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(id);
-          reject(new Error(`Mac 小红书命令超时 (${payload.cmd})`));
+          if (daemonProc === proc) {
+            try { proc.kill('SIGKILL'); } catch {}
+            daemonProc = null;
+            daemonRl = null;
+          }
+          const err = new Error(`Mac 小红书命令超时 (${payload.cmd})`);
+          err.code = 'DAEMON_TIMEOUT';
+          reject(err);
         }, timeoutMs);
         pending.set(id, { resolve, reject, timer });
         proc.stdin.write(JSON.stringify({ ...payload, id }) + '\n');
       });
+    };
+    const run = async () => {
+      try {
+        return await execOnce();
+      } catch (err) {
+        if (allowRetry && err && err.code === 'DAEMON_TIMEOUT') {
+          return await execOnce();
+        }
+        throw err;
+      }
     };
     const next = queue.then(run, run);
     queue = next.catch(() => {});
@@ -965,7 +989,7 @@ function createMacAppClient() {
 
   return {
     async status() {
-      return sendDaemonCmd({ cmd: 'status' }, 20000);
+      return sendDaemonCmd({ cmd: 'status' }, 20000, true);
     },
     async inspect(opts = {}) {
       return sendDaemonCmd(
@@ -977,7 +1001,8 @@ function createMacAppClient() {
           maxWidth: opts.maxWidth || 420,
           quality: opts.quality || 0.68,
         },
-        20000
+        20000,
+        true
       );
     },
     async cropLast(opts = {}) {
