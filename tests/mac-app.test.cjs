@@ -844,9 +844,10 @@ test('v1.9.0: single-pass precheck breaks 10-row Page 1 floor, handles duplicate
   const savedReport = saveAuditReportHtml(pre, { driver: 'mac_app', pluginVersion: '1.11.0', outputDir: tmpReportDir });
   assert.ok(fs.existsSync(savedReport.filePath));
   const htmlContent = fs.readFileSync(savedReport.filePath, 'utf8');
-  assert.ok(htmlContent.includes('小红书黑名单清理 · 结束报告'));
-  assert.ok(htmlContent.includes('确认已注销'));
-  assert.ok(htmlContent.includes('spoofed_name_blocked_by_real_red_id'));
+  assert.ok(htmlContent.includes('小红书黑名单核对报告'));
+  assert.ok(htmlContent.includes('已确认注销'));
+  assert.ok(htmlContent.includes('已拦截改名伪装'));
+  assert.ok(htmlContent.includes('完整黑名单提取清单（共 16 人'));
   fs.rmSync(tmpReportDir, { recursive: true, force: true });
 
   const cands = listOnlyCands;

@@ -937,7 +937,7 @@ function createMacAppRunner(macClient, opts = {}) {
             job.stats.deactivated++;
             let listRowShot = null;
             if (captureScreenshots) {
-              listRowShot = await grabShot({ cropRel: row.cropRel, maxWidth: 380, quality: 0.68 });
+              listRowShot = await grabShot({ cropRel: row.cropRel, maxWidth: 520, quality: 0.78 });
             }
             const itemIndex = job.items.length;
             job.items.push({
@@ -1384,8 +1384,8 @@ function createMacAppRunner(macClient, opts = {}) {
             if (captureScreenshots) {
               const tapFullShot = await grabShot({
                 markerRel: [hitRow.relTap.x, hitRow.relTap.y],
-                maxWidth: 360,
-                quality: 0.65,
+                maxWidth: 640,
+                quality: 0.8,
               });
               pushAuditFrame(
                 job,
@@ -1455,8 +1455,8 @@ function createMacAppRunner(macClient, opts = {}) {
             job.stats.checked++;
             let profileShot = null;
             if (captureScreenshots) {
-              profileShot = await grabShot({ cropRel: profile.headerCropRel, maxWidth: 420, quality: 0.68 });
-              const fullProfShot = await grabShot({ maxWidth: 360, quality: 0.65 });
+              profileShot = await grabShot({ cropRel: profile.headerCropRel, maxWidth: 720, quality: 0.85 });
+              const fullProfShot = await grabShot({ maxWidth: 640, quality: 0.8 });
               const verdictLabel =
                 profile.verdict === 'CONFIRMED_DEACTIVATED'
                   ? '确认已注销（双信号）'
@@ -1620,13 +1620,22 @@ function createMacAppRunner(macClient, opts = {}) {
               maxWaitMs: 4000,
               spinnerExtraMs: 3000,
             });
-          } else if (gap > 16) {
+          } else if (gap > 24) {
+            await macClient.scroll(-68, 16);
+            p2Scrolls++;
+            job.stats.scrolls = scrollCount + p2Scrolls;
+            await waitForScrollArrival(job, params, rawNameSig, {
+              minSettleMs: 380,
+              maxWaitMs: 1400,
+              spinnerExtraMs: 3000,
+            });
+          } else if (gap > 12) {
             await macClient.scroll(-48, 12);
             p2Scrolls++;
             job.stats.scrolls = scrollCount + p2Scrolls;
             await waitForScrollArrival(job, params, rawNameSig, {
-              minSettleMs: 700,
-              maxWaitMs: 1800,
+              minSettleMs: 520,
+              maxWaitMs: 1600,
               spinnerExtraMs: 3000,
             });
           } else {
@@ -1634,11 +1643,39 @@ function createMacAppRunner(macClient, opts = {}) {
             p2Scrolls++;
             job.stats.scrolls = scrollCount + p2Scrolls;
             await waitForScrollArrival(job, params, rawNameSig, {
-              minSettleMs: 950,
-              maxWaitMs: 2200,
+              minSettleMs: 850,
+              maxWaitMs: 2000,
               spinnerExtraMs: 3000,
             });
           }
+        }
+
+        // After the final candidate's Back click, Mac Xiaohongshu resets to Page 1 (10 rows only) with empty space below.
+        // Pull up once so Page 2 loads cleanly and the user never sees a scary "only 10 rows left" frozen list!
+        if (!isMockClock && !job.stopRequested && job.stats.listedTotal > 10) {
+          try {
+            const settle = await waitForAxCondition(
+              (nodes) => {
+                const info = parseMacBlacklistRows(nodes, params);
+                return { ready: info.isBlacklistPage && info.rows.length > 0, info };
+              },
+              params,
+              job,
+              2500,
+              false
+            );
+            const curInfo = settle.match?.info;
+            if (curInfo && curInfo.isBlacklistPage && curInfo.rows.length > 0 && curInfo.rows.length <= 10) {
+              const rawSig = curInfo.rows.map((r) => r.displayName).join('|');
+              await macClient.scroll(-68, 20);
+              await waitForScrollArrival(job, params, rawSig, {
+                minSettleMs: 1200,
+                maxWaitMs: 3200,
+                spinnerExtraMs: 2500,
+              });
+              pushLog(job, 'info', '[收尾恢复] 已自动触发黑名单第 2 页加载，确保切回小红书可正常流畅滚动查看全部黑名单');
+            }
+          } catch {}
         }
 
         pushLog(
